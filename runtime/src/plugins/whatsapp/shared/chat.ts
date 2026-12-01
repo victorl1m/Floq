@@ -7,6 +7,8 @@ export interface Chat {
   /** The user themself: their own WhatsApp account or their saved own number ("Message yourself"). */
   isSelf?: boolean;
   lastType?: MessageType; lastAck?: number; lastDeleted?: boolean; lastSenderName?: string;
+  /** About the last message: file name, duration (s), GIF, call kind/outcome, place, contact(s), poll name. */
+  lastDetail?: { file?: string; duration?: number; gif?: boolean; video?: boolean; callStatus?: string; live?: boolean; place?: string; contact?: string; contacts?: number; poll?: string };
   archived?: boolean; pinned?: boolean; muted?: boolean; blocked?: boolean; markedUnread?: boolean;
   /** Version stamp of the stored profile picture (fetch it with GET /avatar?chatId=), or null when there is none. */
   avatar?: number | null;
@@ -101,18 +103,33 @@ export function hueOf(id: string): number {
   return h % 360;
 }
 
-/** Preview parts for the chat row: the UI renders the "You: " prefix and the file icon. */
-const TYPE_LABEL: Partial<Record<MessageType, string>> = { image: "Photo", video: "Video", audio: "Audio", ptt: "Voice message", document: "Document", sticker: "Sticker", location: "Location", vcard: "Contact", poll: "Poll", call: "Call" };
-/** Preview parts for the chat row: the UI renders the "You: " prefix and the icon of `kind`. */
-export function previewText(c: ChatLike): { prefix: string; text: string; media: boolean; kind: MessageType } {
+const mmss = (s: number) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, "0")}`;
+/** A missed / declined / unanswered call, by its stored status. */
+export const callMissed = (status?: string) => /miss|reject|declin|timeout|no.?answer|unanswer|busy/i.test(status ?? "");
+/** Preview parts for the chat row, like the phone: the UI renders the "You: " prefix and the icon of `kind` (a call also gets `video` / `missed`). */
+export function previewText(c: ChatLike): { prefix: string; text: string; media: boolean; kind: MessageType; video?: boolean; missed?: boolean } {
   const text = (c.lastBody ?? "").replace(/\s+/g, " ").trim();
   const prefix = c.lastFromMe ? "You: " : kindOf(c) === "group" && c.lastSenderName ? `${c.lastSenderName.split(" ")[0]}: ` : "";
-  const kind = c.lastType ?? "chat";
+  const kind = c.lastType ?? "chat", d = c.lastDetail ?? {};
   if (c.lastDeleted) return { prefix: "", text: c.lastFromMe ? "You deleted this message" : "This message was deleted", media: false, kind: "deleted" };
-  const label = TYPE_LABEL[kind];
-  if (label) return { prefix, text: text || label, media: true, kind };
+  const dur = d.duration ? mmss(d.duration) : "";
+  switch (kind) {
+    case "document": return { prefix, text: d.file || text || "Document", media: true, kind };
+    case "image": return { prefix, text: text || (d.gif ? "GIF" : "Photo"), media: true, kind };
+    case "video": return { prefix, text: text || (d.gif ? "GIF" : dur ? `Video (${dur})` : "Video"), media: true, kind };
+    case "ptt": return { prefix, text: dur || "Voice message", media: true, kind };
+    case "audio": return { prefix, text: dur ? `Audio (${dur})` : d.file || "Audio", media: true, kind };
+    case "sticker": return { prefix, text: "Sticker", media: true, kind };
+    case "location": return { prefix, text: d.live ? "Live location" : d.place || text || "Location", media: true, kind };
+    case "vcard": return { prefix, text: (d.contacts ?? 0) > 1 ? `${d.contacts} contacts` : d.contact ? `Contact: ${d.contact}` : "Contact", media: true, kind };
+    case "poll": return { prefix, text: d.poll ? `Poll: ${d.poll}` : text ? `Poll: ${text}` : "Poll", media: true, kind };
+    case "call": {
+      const missed = callMissed(d.callStatus), video = d.video === true;
+      return { prefix: "", text: missed ? `Missed ${video ? "video" : "voice"} call` : video ? "Video call" : "Voice call", media: true, kind, video, missed };
+    }
+  }
   if (text) return { prefix, text, media: false, kind };
-  return c.lastHasMedia ? { prefix, text: "Photo or file", media: true, kind: "document" } : { prefix, text: "No text", media: false, kind };
+  return c.lastHasMedia ? { prefix, text: d.file || "Photo or file", media: true, kind: "document" } : { prefix, text: "No text", media: false, kind };
 }
 
 /** Who wrote a quoted message: "You", their name, their number, or the chat's own name in a 1:1 chat. Never a raw id. */

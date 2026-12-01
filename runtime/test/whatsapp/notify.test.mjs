@@ -333,3 +333,17 @@ test("without a saved name the WhatsApp name is used, then the number", async ()
   await h.idle();
   assert.equal(h.notes[0].title, "Márcia Marques Xavier");
 });
+
+test("the chat list carries what the row preview needs about the last message: a document's file name, a voice note's duration", async () => {
+  const h = await start();
+  await h.message({ from: A, fromMe: false, body: "", hasMedia: true, notifyName: "Marina", media: { mimetype: "application/pdf", filename: "Orcamento 40 canecas.pdf", url: null }, _data: { type: "document", filename: "Orcamento 40 canecas.pdf" } });
+  await h.idle();
+  let row = (await h.chats()).find((c) => c.chatId === A);
+  assert.equal(row.lastType, "document");
+  assert.equal(row.lastDetail.file, "Orcamento 40 canecas.pdf");
+  await h.message({ from: A, fromMe: false, body: "", hasMedia: true, notifyName: "Marina", media: { mimetype: "audio/ogg; codecs=opus", url: null }, _data: { type: "ptt", duration: 83 } });
+  await h.idle();
+  row = (await h.chats()).find((c) => c.chatId === A);
+  assert.equal(row.lastType, "ptt");
+  assert.equal(row.lastDetail.duration, 83);
+});

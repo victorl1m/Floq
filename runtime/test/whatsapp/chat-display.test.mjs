@@ -71,6 +71,26 @@ test("previewText", () => {
   assert.equal(c.previewText(chat({})).text, "No text");
 });
 
+test("previewText per message type, like the phone: file name, durations, calls with kind and outcome, place, contact, poll", () => {
+  const P = (o) => c.previewText(chat({ lastHasMedia: true, ...o }));
+  assert.equal(P({ lastType: "document", lastDetail: { file: "Orçamento 40 canecas.pdf" } }).text, "Orçamento 40 canecas.pdf");
+  assert.equal(P({ lastType: "document" }).text, "Document");
+  assert.equal(P({ lastType: "ptt", lastDetail: { duration: 83 } }).text, "1:23");
+  assert.equal(P({ lastType: "audio", lastDetail: { duration: 7 } }).text, "Audio (0:07)");
+  assert.equal(P({ lastType: "video", lastDetail: { duration: 12 } }).text, "Video (0:12)");
+  assert.equal(P({ lastType: "video", lastDetail: { gif: true } }).text, "GIF");
+  assert.equal(P({ lastType: "image", lastBody: "olha" }).text, "olha");
+  assert.equal(P({ lastType: "sticker" }).text, "Sticker");
+  assert.equal(P({ lastType: "location", lastDetail: { place: "Ateliê Zoe" } }).text, "Ateliê Zoe");
+  assert.equal(P({ lastType: "location", lastDetail: { live: true } }).text, "Live location");
+  assert.equal(P({ lastType: "vcard", lastDetail: { contact: "Ana", contacts: 1 } }).text, "Contact: Ana");
+  assert.equal(P({ lastType: "vcard", lastDetail: { contacts: 3 } }).text, "3 contacts");
+  assert.equal(P({ lastType: "poll", lastDetail: { poll: "Almoço?" } }).text, "Poll: Almoço?");
+  assert.deepEqual(P({ lastType: "call", lastDetail: { video: false, callStatus: "missed" } }), { prefix: "", text: "Missed voice call", media: true, kind: "call", video: false, missed: true });
+  assert.deepEqual(P({ lastType: "call", lastDetail: { video: true, callStatus: "accepted" }, lastFromMe: true }), { prefix: "", text: "Video call", media: true, kind: "call", video: true, missed: false });
+  assert.equal(P({ lastType: "document", lastDetail: { file: "x.pdf" }, chatId: "1@g.us", kind: "group", lastSenderName: "Paulo Lima" }).prefix, "Paulo: ");
+});
+
 test("relativeTime and dayLabel boundaries", () => {
   const rt = (iso) => c.relativeTime(iso, now, L);
   assert.equal(rt(new Date(now - 59_000).toISOString()), "now");

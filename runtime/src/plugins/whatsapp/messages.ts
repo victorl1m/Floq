@@ -1,5 +1,20 @@
 // The message store: rows from webhooks and from WAHA's own history, folded per canonical chat; the chat list and the conversation the UI and agents read.
 import { pgJson } from "./pgsafe.js";
+
+/** What the chat row needs about the last message beyond its text: file name, duration, call kind and outcome, place, contact, poll. */
+function lastDetailOf(media: unknown, extra: unknown): Record<string, string | number | boolean> | undefined {
+  const m = media && typeof media === "object" ? (media as Record<string, unknown>) : {}, e = extra && typeof extra === "object" ? (extra as Record<string, unknown>) : {};
+  const o = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : null);
+  const d: Record<string, string | number | boolean> = {};
+  if (typeof m.filename === "string" && m.filename) d.file = m.filename.slice(0, 120);
+  if (typeof m.duration === "number" && m.duration > 0) d.duration = Math.round(m.duration);
+  if (m.gif === true) d.gif = true;
+  const call = o(e.call); if (call) { d.video = call.video === true; d.callStatus = String(call.status ?? "").slice(0, 30); }
+  const loc = o(e.location); if (loc) { if (loc.live === true) d.live = true; const n = String(loc.name || loc.address || "").trim(); if (n) d.place = n.slice(0, 80); }
+  if (Array.isArray(e.vcards)) { d.contacts = e.vcards.length; const n = o(e.vcards[0])?.name; if (typeof n === "string" && n) d.contact = n.slice(0, 80); }
+  const poll = o(e.poll); if (poll && typeof poll.name === "string" && poll.name) d.poll = poll.name.slice(0, 120);
+  return Object.keys(d).length ? d : undefined;
+}
 import type { Core, WebhookEvent } from "./core.js";
 import { notifierOf } from "./notify.js";
 import type { Identity } from "./identity.js";
@@ -194,10 +209,10 @@ export function createStore(core: Core, identity: Identity): Store {
          vis AS (SELECT u.* FROM msgs u LEFT JOIN {{p}}chat_state st ON st.user_id = $1 AND st.session = $S AND st.chat_id = u.cid WHERE st.cleared_at IS NULL OR u.sent_at > st.cleared_at),
          agg AS (SELECT cid, MAX(sent_at) AS last_at, COUNT(*)::int AS total FROM vis GROUP BY cid),
          -- One pass each instead of a scan per chat: an imported history has thousands of chats.
-         lst AS (SELECT DISTINCT ON (cid) cid, body, from_me, has_media, type, ack, deleted_at, sender_name, sender FROM vis ORDER BY cid, sent_at DESC, id DESC),
+         lst AS (SELECT DISTINCT ON (cid) cid, body, from_me, has_media, type, ack, deleted_at, sender_name, sender, media, extra FROM vis ORDER BY cid, sent_at DESC, id DESC),
          unr AS (SELECT u.cid, COUNT(*)::int AS n FROM vis u LEFT JOIN {{p}}chat_reads r ON r.user_id = $1 AND r.session = $S AND r.chat_id = u.chat_id
                   WHERE u.from_me = FALSE AND (r.read_at IS NULL OR u.created_at > r.read_at) GROUP BY u.cid)
-         SELECT a.cid AS chat_id, a.last_at, a.total, l.body AS last_body, l.from_me AS last_from_me, l.has_media AS last_has_media, l.type AS last_type, l.ack AS last_ack, l.deleted_at AS last_deleted,
+         SELECT a.cid AS chat_id, a.last_at, a.total, l.body AS last_body, l.from_me AS last_from_me, l.has_media AS last_has_media, l.type AS last_type, l.media AS last_media, l.extra AS last_extra, l.ack AS last_ack, l.deleted_at AS last_deleted,
                 COALESCE((SELECT NULLIF(k2.name, '') FROM {{p}}contacts k2 WHERE k2.user_id = $1 AND k2.session = $S AND k2.chat_id = l.sender LIMIT 1), NULLIF(l.sender_name, ''), (SELECT NULLIF(k2.push_name, '') FROM {{p}}contacts k2 WHERE k2.user_id = $1 AND k2.session = $S AND k2.chat_id = l.sender LIMIT 1), '') AS last_sender_name, c.name AS name, c.push_name AS push_name, c.phone AS phone, c.has_picture AS has_picture, c.picture_at AS picture_at, c.blocked AS blocked,
                 COALESCE(st.archived, FALSE) AS archived, COALESCE(st.pinned, FALSE) AS pinned, st.muted_until AS muted_until, COALESCE(st.marked_unread, FALSE) AS marked_unread, COALESCE(st.labels, '[]'::jsonb) AS labels,
                 COALESCE(unr.n, 0) AS unread
@@ -217,7 +232,7 @@ export function createStore(core: Core, identity: Identity): Store {
         const name = (x.name ? String(x.name) : "") || (x.push_name ? String(x.push_name) : "") || (isSelf && me?.name && meChat === chatId ? me.name : "");
         return {
           chatId, kind: kind === "channel" || kind === "status" ? "other" : kind, name: name || null, phone: digits ? displayDigits(digits) : null, isSelf,
-          lastBody: x.last_deleted ? "" : String(x.last_body ?? "").slice(0, 200), lastFromMe: x.last_from_me === true, lastHasMedia: x.last_has_media === true, lastType: String(x.last_type ?? "chat"),
+          lastBody: x.last_deleted ? "" : String(x.last_body ?? "").slice(0, 200), lastFromMe: x.last_from_me === true, lastHasMedia: x.last_has_media === true, lastType: String(x.last_type ?? "chat"), lastDetail: x.last_deleted ? undefined : lastDetailOf(x.last_media, x.last_extra),
           lastAck: Number(x.last_ack) || 0, lastDeleted: Boolean(x.last_deleted), lastSenderName: kind === "group" ? String(x.last_sender_name ?? "") : "",
           lastAt: iso(x.last_at), total: Number(x.total) || 0, unread: Math.max(Number(x.unread) || 0, x.marked_unread === true ? 1 : 0), markedUnread: x.marked_unread === true,
           archived: x.archived === true, pinned: x.pinned === true, muted: x.muted_until ? new Date(x.muted_until as string).getTime() > Date.now() : false, blocked: x.blocked === true,

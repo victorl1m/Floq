@@ -41,4 +41,5 @@ export const INBOX_CSS = `
 .wa-root .wa-gate-back svg{width:16px;height:16px}
 .wa-list-pane .wa-head{gap:2px}
 .wa-list-pane .wa-title{margin-right:auto}
+.wa-preview-missed,.wa-preview-missed svg{color:var(--wa-danger)}
 `;

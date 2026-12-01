@@ -129,7 +129,7 @@ function createOne(opts: Opts, profile: Profile) {
     { chatId: "447911123456@c.us", kind: "user", name: "James Whitfield", phone: "447911123456", unread: 0, last: msg(true, "Thanks James, the invoice is attached. Let me know if the delivery window on Thursday still works for you and the team.", at(5, 10, 15), { ack: 3 }) },
     { chatId: "5531988887777@c.us", kind: "user", name: "Papelaria Aurora", phone: "5531988887777", unread: 0, last: msg(false, "", at(9, 17, 45), { type: "ptt", media: media("audio/ogg", "", { duration: 12 }) }), avatar: 4 },
     { chatId: "5541977776666@c.us", kind: "user", name: "Lucas", phone: "5541977776666", unread: 0, last: msg(false, "👍", at(21, 9, 5)) },
-    { chatId: "5551966665555@c.us", kind: "user", name: "Gráfica Ponto Certo", phone: "5551966665555", unread: 0, last: msg(true, "Arte final aprovada", at(40, 13, 20), { ack: 1 }) },
+    { chatId: "5551966665555@c.us", kind: "user", name: "Gráfica Ponto Certo", phone: "5551966665555", unread: 0, last: msg(false, "", at(40, 13, 20), { type: "call", call: { video: false, status: "missed" } }) },
     { chatId: "5561955554444@c.us", kind: "user", name: "Helena Prado", phone: "5561955554444", unread: 0, last: msg(false, "Obrigada pelo atendimento!", at(75, 18, 2)), archived: true },
     { chatId: "5571944443322@c.us", kind: "user", name: "Fornecedor Antigo", phone: "5571944443322", unread: 0, last: msg(false, "Tabela 2024 em anexo", at(120, 11, 0), { type: "document", media: media("application/pdf", "tabela.pdf") }), archived: true },
   ];
@@ -153,6 +153,7 @@ function createOne(opts: Opts, profile: Profile) {
     const l = log(c.chatId), last = l[l.length - 1], s = state_.get(c.chatId)!;
     return {
       chatId: c.chatId, kind: c.kind, name: c.name, phone: c.phone, isSelf: c.isSelf === true, lastBody: last?.deleted ? "" : last?.body ?? "", lastFromMe: last?.fromMe ?? false, lastHasMedia: last?.hasMedia ?? false, lastType: last?.type ?? "chat",
+      lastDetail: last && !last.deleted ? { file: last.media?.filename || undefined, duration: last.media?.duration || undefined, video: last.call?.video, callStatus: last.call?.status } : undefined,
       lastAck: last?.ack ?? 0, lastDeleted: last?.deleted === true, lastSenderName: c.kind === "group" ? last?.senderName ?? "" : "", lastAt: last?.sentAt ?? ago(0), total: l.length, unread: Math.max(s.unread, s.markedUnread ? 1 : 0), markedUnread: s.markedUnread,
       archived: s.archived, pinned: s.pinned, muted: s.muted, blocked: false, avatar: c.avatar ?? null, labels: c.chatId === MARINA ? ["1"] : [],
     };

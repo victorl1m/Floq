@@ -428,7 +428,7 @@ test("the chat list contract; contacts are learned from inbound 1:1 messages; th
   const chats = await h.chats();
   assert.deepEqual(chats.map((c) => [c.chatId, c.kind, c.name, c.phone, c.unread, c.lastType]), [["123456789012345@lid", "user", null, null, 1, "chat"], [G, "group", null, null, 1, "image"], [A, "user", "Maria", "5511988887777", 1, "chat"]]);
   assert.equal(chats[2].lastBody.length, 200); assert.equal(chats[1].lastHasMedia, true); assert.equal(chats[1].lastSenderName, "Maria");
-  assert.deepEqual(Object.keys(chats[0]).sort(), ["archived", "avatar", "blocked", "chatId", "isSelf", "kind", "labels", "lastAck", "lastAt", "lastBody", "lastDeleted", "lastFromMe", "lastHasMedia", "lastSenderName", "lastType", "markedUnread", "muted", "name", "phone", "pinned", "total", "unread"]);
+  assert.deepEqual(Object.keys(chats[0]).sort(), ["archived", "avatar", "blocked", "chatId", "isSelf", "kind", "labels", "lastAck", "lastAt", "lastBody", "lastDeleted", "lastDetail", "lastFromMe", "lastHasMedia", "lastSenderName", "lastType", "markedUnread", "muted", "name", "phone", "pinned", "total", "unread"]);
   assert.ok(!JSON.stringify(chats).includes("status@broadcast"), "stories are not a chat");
   await h.sql("INSERT INTO chat_state (user_id, chat_id, muted_until) VALUES ('u1', $1, now() + interval '1 hour')", [A]);
   await h.message({ from: A, body: "quiet" });

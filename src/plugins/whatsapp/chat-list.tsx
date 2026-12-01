@@ -1,3 +1,4 @@
+import { IconCallMissed, IconPhone, IconVideo } from "./icons-bubbles";
 import { ChatListSkeleton } from "./skeletons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Input, Tooltip, TooltipContent, TooltipTrigger, cn } from "@/plugins/kit";
@@ -31,7 +32,7 @@ function PreviewTick({ ack }: { ack: number }) {
 function Row({ chat, selected, now, onSelect, menu, extra }: { chat: Chat; selected: boolean; now: Date; onSelect: () => void; menu?: ReactNode; extra?: ReactNode }) {
   const p = previewText(chat);
   const unread = chat.unread ?? 0;
-  const KindIcon = p.media || p.kind === "deleted" ? KIND_ICON[p.kind] ?? IconFile : null;
+  const KindIcon = p.kind === "call" ? (p.missed ? IconCallMissed : p.video ? IconVideo : IconPhone) : p.media || p.kind === "deleted" ? KIND_ICON[p.kind] ?? IconFile : null;
   return (
     <li className="wa-rowwrap">
       <button type="button" className={cn("wa-row", unread > 0 && "wa-unread")} aria-current={selected ? "true" : undefined} onClick={onSelect}>
@@ -39,7 +40,7 @@ function Row({ chat, selected, now, onSelect, menu, extra }: { chat: Chat; selec
         <span className="wa-body">
           <span className="wa-line"><span className="wa-name">{chatTitle(chat)}</span><span className="wa-time">{relativeTime(chat.lastAt, now)}</span></span>
           <span className="wa-line">
-            <span className={cn("wa-preview", p.kind === "deleted" && "wa-preview-quiet")}>
+            <span className={cn("wa-preview", p.kind === "deleted" && "wa-preview-quiet", p.missed && "wa-preview-missed")}>
               {chat.lastFromMe && !chat.lastDeleted && <PreviewTick ack={chat.lastAck ?? 1} />}
               {!chat.lastFromMe && p.prefix && <span className="wa-prefix">{p.prefix}</span>}
               {KindIcon && <KindIcon />}<span>{p.text}</span>

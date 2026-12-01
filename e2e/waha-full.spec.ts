@@ -361,3 +361,14 @@ for (const theme of ['dark', 'light'] as const) {
     await page.screenshot({ path: `/home/agent/Artifacts/1151cd0e-3578-48c7-8816-0d0c82f16a7f/waha-skeleton-${theme}.png` });
   });
 }
+
+test('chat rows preview each message type like the phone: document name, voice duration, missed call in red with its icon', async ({ page }) => {
+  await open(page, 'theme=dark');
+  await expect(row(page, 'Fornecedor Antigo').or(page.locator('.wa-row').filter({ hasText: 'Papelaria Aurora' })).first()).toBeVisible();
+  const call = page.locator('.wa-row').filter({ hasText: 'Gráfica Ponto Certo' });
+  await expect(call.locator('.wa-preview')).toHaveText(/Missed voice call/);
+  await expect(call.locator('.wa-preview-missed svg')).toHaveCount(1);
+  const voice = page.locator('.wa-row').filter({ hasText: 'Papelaria Aurora' });
+  await expect(voice.locator('.wa-preview')).toHaveText(/\d:\d\d/);
+  await page.screenshot({ path: '/home/agent/Artifacts/1151cd0e-3578-48c7-8816-0d0c82f16a7f/waha-previews-dark.png' });
+});
