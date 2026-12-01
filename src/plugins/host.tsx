@@ -106,6 +106,22 @@ export function usePluginApi(pluginId: string) {
   }, [client, pluginId]);
 }
 
+export interface PluginUploader {
+  /** Streams the file to the plugin's upload store and resolves its upload id. */
+  upload(file: Blob & { name?: string }, options?: { signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void }): Promise<{ uploadId: string; size: number; filename: string; mime: string }>;
+  /** Drops a pending upload that will not be sent (best effort, never throws). */
+  discard(uploadId: string): void;
+}
+
+/** Streams big files to a plugin without base64: the plugin's routes then take the returned upload id instead of the bytes. */
+export function usePluginUpload(pluginId: string): PluginUploader {
+  const { client } = useRuntime();
+  return useMemo<PluginUploader>(() => ({
+    upload: (file, options) => (client ? client.pluginUpload(pluginId, file, options) : Promise.reject(new Error("Not signed in"))),
+    discard: (uploadId) => { if (client) void client.pluginUploadDelete(pluginId, uploadId).catch(() => undefined); },
+  }), [client, pluginId]);
+}
+
 /** Live `ctx.events.publish` frames of one plugin and event name, for the signed-in user only. The callback may change between renders. */
 export function usePluginEvent<T = unknown>(pluginId: string, name: string, callback: (data: T) => void): void {
   const latest = useRef(callback);

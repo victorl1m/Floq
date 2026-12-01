@@ -3,6 +3,9 @@ import { Button, Dialog, DialogContent, DialogDescription, DialogFooter, DialogH
 import { displayName, fullDate, relativeTime, timeOf } from "@whatsapp-shared/chat";
 import { Avatar } from "./avatar";
 import { errorCode, errorStatus, useWa, useWaEvent } from "./context";
+import { usePluginUpload } from "@/plugins/kit";
+import { formatBytes, kindOfFile, limitLabel, maxBytesFor } from "./composer-utils";
+import type { UploadState } from "./attachments";
 import { IconArrowLeft, IconRefresh, IconX, Spinner, IconAlert } from "./icons";
 import { IconChevronLeft, IconChevronRight, IconImageSmall, IconPlusSmall, IconStatus, IconTextT, IconTrashSmall } from "./icons-more";
 
@@ -12,7 +15,6 @@ export interface StatusGroup { poster: StatusPoster; items: StatusItem[] }
 
 /** How long a text or photo status stays on screen. */
 export const STORY_MS = 5000;
-const UPLOAD_MAX = 5 * 1024 * 1024;
 const TEXT_MAX = 700;
 export const STATUS_COLORS = ["#38b42f", "#0d8b78", "#1f7aec", "#8e24aa", "#d4337a", "#e8661a", "#54656f", "#202c33"];
 const asText = (e: unknown) => (e instanceof Error ? e.message : "Something went wrong.");
@@ -136,7 +138,20 @@ const Missing = ({ loading }: { loading: boolean }) => <div className="wa-story-
 
 // ---- composer ----
 function StatusComposer({ open, onOpenChange, onPosted }: { open: boolean; onOpenChange: (o: boolean) => void; onPosted: () => void }) {
-  const { api } = useWa();
+  const { api, pluginId } = useWa();
+  const uploader = usePluginUpload(pluginId);
+  const [up, setUp] = useState<UploadState | null>(null);
+  const job = useRef<AbortController | null>(null);
+  /** Drops the file: stops a transfer in flight, or deletes what is already stored. */
+  const dropFile = useCallback((state: UploadState | null) => {
+    job.current?.abort(); job.current = null;
+    if (state?.status === "done") uploader.discard(state.uploadId);
+  }, [uploader]);
+  const upRef = useRef(up);
+  upRef.current = up;
+  const dropRef = useRef(dropFile);
+  dropRef.current = dropFile;
+  useEffect(() => () => { if (upRef.current) dropRef.current(upRef.current); }, []); // closed without posting
   const [mode, setMode] = useState<"text" | "media">("text");
   const [text, setText] = useState("");
   const [color, setColor] = useState(STATUS_COLORS[0]);
@@ -145,22 +160,41 @@ function StatusComposer({ open, onOpenChange, onPosted }: { open: boolean; onOpe
   const [caption, setCaption] = useState("");
   const [busy, setBusy] = useState(false);
   const pick = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (!open) { setText(""); setFile(null); setCaption(""); setMode("text"); } }, [open]);
+  useEffect(() => { if (!open) { dropFile(upRef.current); setUp(null); setText(""); setFile(null); setCaption(""); setMode("text"); } }, [open, dropFile]);
   useEffect(() => { if (!file) { setPreview(""); return; } const u = URL.createObjectURL(file); setPreview(u); return () => URL.revokeObjectURL(u); }, [file]);
 
   const choose = (f: File | undefined) => {
     if (!f) return;
     if (!/^(image|video)\//.test(f.type)) { toast.error("Pick a photo or a video"); return; }
-    if (f.size > UPLOAD_MAX) { toast.error("That file is too large", { description: "Status files up to 5 MB can be posted from Floq." }); return; }
+    if (f.size === 0) { toast.error("That file is empty"); return; }
+    if (f.size > maxBytesFor(kindOfFile(f))) { toast.error("That file is too large", { description: `${f.name} is ${formatBytes(f.size)}; WhatsApp allows up to ${limitLabel}.` }); return; }
+    dropFile(upRef.current);
     setFile(f);
+    startUpload(f);
+  };
+  /** The file starts uploading as soon as it is chosen; Post waits for it. */
+  const startUpload = (f: File) => {
+    const ctl = new AbortController();
+    job.current = ctl;
+    setUp({ status: "uploading", pct: 0 });
+    let last = -1;
+    uploader.upload(f, { signal: ctl.signal, onProgress: (l, t) => { const pct = t > 0 ? Math.min(99, Math.floor((l / t) * 100)) : 0; if (pct !== last && job.current === ctl) { last = pct; setUp({ status: "uploading", pct }); } } }).then((r) => {
+      if (ctl.signal.aborted) { uploader.discard(r.uploadId); return; }
+      job.current = null;
+      setUp({ status: "done", uploadId: r.uploadId });
+    }, (e: unknown) => {
+      if (ctl.signal.aborted) return;
+      job.current = null;
+      setUp({ status: "error", message: e instanceof Error && errorStatus(e) ? e.message : "The upload was interrupted. Check your connection and retry." });
+    });
   };
   const post = async () => {
     setBusy(true);
     try {
       if (mode === "text") await api("/status/text", { method: "POST", body: { text: text.trim(), backgroundColor: color } });
-      else if (file) {
-        const data = await new Promise<string>((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = () => rej(new Error("Could not read the file")); r.readAsDataURL(file); });
-        await api(file.type.startsWith("video/") ? "/status/video" : "/status/image", { method: "POST", body: { mime: file.type, filename: file.name, data, caption: caption.trim() } });
+      else if (file && up?.status === "done") {
+        await api(file.type.startsWith("video/") ? "/status/video" : "/status/image", { method: "POST", body: { uploadId: up.uploadId, mime: file.type, filename: file.name, caption: caption.trim() } });
+        setUp(null); // the stored file belongs to the post now
       }
       toast.success("Status posted");
       onOpenChange(false);
@@ -168,7 +202,7 @@ function StatusComposer({ open, onOpenChange, onPosted }: { open: boolean; onOpe
     } catch (e) { fail("Status not posted", e); }
     finally { setBusy(false); }
   };
-  const ok = mode === "text" ? !!text.trim() : !!file;
+  const ok = mode === "text" ? !!text.trim() : !!file && up?.status === "done";
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="wa-portal wa-mdlg wa-sc">
@@ -192,8 +226,10 @@ function StatusComposer({ open, onOpenChange, onPosted }: { open: boolean; onOpe
             {file ? (
               <div className="wa-sc-media">{file.type.startsWith("video/") ? <video src={preview} controls muted /> : <img src={preview} alt="Selected photo" />}</div>
             ) : (
-              <button type="button" className="wa-sc-drop" onClick={() => pick.current?.click()}><IconImageSmall /><b>Choose a photo or video</b><span>Up to 5 MB</span></button>
+              <button type="button" className="wa-sc-drop" onClick={() => pick.current?.click()}><IconImageSmall /><b>Choose a photo or video</b><span>Photos and videos up to 100 MB</span></button>
             )}
+            {file && up?.status === "uploading" && <div className="wa-sc-up" role="progressbar" aria-label={`Uploading ${file.name}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={up.pct}><i style={{ width: up.pct + "%" }} /><span>Uploading {up.pct}%</span></div>}
+            {file && up?.status === "error" && <div className="wa-sc-up wa-sc-up-err" role="alert"><span>{up.message}</span><Button type="button" variant="ghost" size="sm" className="wa-dbtn" onClick={() => startUpload(file)}>Retry</Button></div>}
             {file && <div className="wa-sc-cap"><input type="text" value={caption} maxLength={700} placeholder="Add a caption" aria-label="Caption" onChange={(e) => setCaption(e.target.value)} /><Button type="button" variant="ghost" size="sm" className="wa-dbtn" onClick={() => pick.current?.click()}>Change</Button></div>}
           </>
         )}

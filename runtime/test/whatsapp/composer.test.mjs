@@ -44,20 +44,35 @@ test("formatBytes", () => {
   assert.equal(u.formatBytes(500), "500 B");
   assert.equal(u.formatBytes(2048), "2 KB");
   assert.equal(u.formatBytes(3.5 * 1024 * 1024), "3.5 MB");
+  assert.equal(u.formatBytes(130 * 1024 * 1024), "130.0 MB");
+  assert.equal(u.formatBytes(2.1 * 1024 ** 3), "2.1 GB");
 });
 
 test("screenFiles: size cap, empty files, count cap", () => {
-  const big = { name: "big.mov", size: u.MAX_FILE_BYTES + 1 };
+  const big = { name: "movie.mp4", type: "video/mp4", size: 130 * 1024 * 1024 };
   const r = u.screenFiles([{ name: "a.png", size: 10 }, big, { name: "z.txt", size: 0 }], 0);
   assert.deepEqual(r.ok, [0]);
   assert.equal(r.errors.length, 2);
-  assert.match(r.errors[0], /big\.mov/);
-  assert.match(r.errors[0], /3\.5 MB/);
+  assert.equal(r.errors[0], "movie.mp4 is 130.0 MB; WhatsApp allows up to 100 MB for photos, videos and audio (documents up to 2 GB).");
+  // per kind: 100 MB for photo/video/audio, 2 GB for documents
+  assert.equal(u.MAX_MEDIA_BYTES, 100 * 1024 * 1024);
+  assert.equal(u.MAX_DOCUMENT_BYTES, 2 * 1024 ** 3);
+  assert.deepEqual(u.screenFiles([{ name: "x.mp4", type: "video/mp4", size: u.MAX_MEDIA_BYTES }, { name: "y.pdf", type: "application/pdf", size: 1.5 * 1024 ** 3 }, { name: "z.iso", size: u.MAX_DOCUMENT_BYTES + 1 }, { name: "w.mp3", type: "audio/mpeg", size: u.MAX_MEDIA_BYTES + 1 }], 0).ok, [0, 1]);
   const many = Array.from({ length: 4 }, (_, i) => ({ name: "f" + i, size: 1 }));
   const c = u.screenFiles(many, 8);
   assert.deepEqual(c.ok, [0, 1]);
   assert.equal(c.errors.length, 1);
   assert.match(c.errors[0], /At most 10/);
+});
+
+test("droppedFiles: folders are counted, files kept", () => {
+  const file = (n) => ({ name: n, size: 5, type: "text/plain" });
+  const item = (n, dir) => ({ kind: "file", webkitGetAsEntry: () => ({ isDirectory: dir }), getAsFile: () => file(n) });
+  const r = u.droppedFiles({ items: [item("a.txt", false), item("pasta", true), { kind: "string", getAsFile: () => null }] });
+  assert.deepEqual(r.files.map((f) => f.name), ["a.txt"]);
+  assert.equal(r.folders, 1);
+  const legacy = u.droppedFiles({ files: [file("b.txt"), { name: "pasta", size: 0, type: "" }] });
+  assert.deepEqual([legacy.files.length, legacy.folders], [1, 1]);
 });
 
 test("insertAtCursor: caret, selection and clamping", () => {

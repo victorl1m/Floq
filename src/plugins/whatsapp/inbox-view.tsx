@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { PluginPage, PluginState, toast, usePluginApi, usePluginEvent } from "@/plugins/kit";
+import { PluginPage, PluginState, toast, usePluginApi, usePluginEvent, usePluginUpload } from "@/plugins/kit";
 import type { PluginViewProps } from "@/plugins/sdk";
 import { quoteOf, type Chat, type Message, type MessageType, type Quote } from "@whatsapp-shared/chat";
 import { featuresOf, type Engine, type Features } from "@whatsapp-shared/features";
@@ -78,16 +78,10 @@ const visible = () => typeof document === "undefined" || document.visibilityStat
 function useWaEventHere<T>(pluginId: string, session: string, name: string, fn: (data: T) => void) {
   usePluginEvent<T>(pluginId, name, (data) => { const s = (data as { session?: unknown } | null)?.session; if (typeof s === "string" && s !== session) return; fn(data); });
 }
-const toBase64 = (blob: Blob) => new Promise<string>((resolve, reject) => {
-  const r = new FileReader();
-  r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ""));
-  r.onerror = () => reject(new Error("Could not read the file."));
-  r.readAsDataURL(blob);
-});
 /** What a refused request means, in the user's words. */
 function explain(e: unknown): string {
   if (errorCode(e) === "unsupported" || errorStatus(e) === 501) return "Your WAHA engine does not support this.";
-  if (errorCode(e) === "payload_too_large" || errorStatus(e) === 413) return "The file is too large to send from Floq. Update Floq if you are on an older version, or send a smaller file.";
+  if (errorCode(e) === "file_too_large" || errorCode(e) === "payload_too_large" || errorStatus(e) === 413) return errorText(e); // the runtime words this one for the user (file and limit)
   return errorText(e);
 }
 
@@ -147,6 +141,7 @@ export default function InboxView({ plugin, view }: PluginViewProps) {
 
 /** The inbox of one account: chat list, conversation and its side panels. Everything sent here is the user's own click, from this account. */
 function AccountInbox({ plugin, api, session, status: first, account, many, wanted }: PluginViewProps & { api: Api; session: string; status: Status; account: Account | null; many: boolean; wanted?: { chat: string; n: number } | null }) {
+  const uploader = usePluginUpload(plugin.id);
   const [phase, setPhase] = useState<Phase>({ kind: "ready", status: first });
   const [chats, setChats] = useState<Chat[] | null>(null);
   const [archived, setArchived] = useState<Chat[]>([]);
@@ -372,18 +367,22 @@ function AccountInbox({ plugin, api, session, status: first, account, many, want
         const localUrl = kind === "image" || kind === "video" ? URL.createObjectURL(a.file) : undefined;
         const caption = i === 0 ? text : "";
         await deliver(chatId, { body: caption, hasMedia: true, type: kind as MessageType, replyTo: i === 0 ? replyTo : null, localUrl, media: { mime: a.file.type, filename: a.file.name, size: a.file.size, duration: null, width: null, height: null, available: true } },
-          async () => api("/send-media", { method: "POST", body: { chatId, kind, mime: a.file.type || "application/octet-stream", filename: a.file.name, data: await toBase64(a.file), ...(caption ? { caption } : {}), ...(i === 0 && replyTo ? { replyTo: replyTo.id } : {}) } }),
+          async () => api("/send-media", { method: "POST", body: { chatId, kind, uploadId: uploadIdOf(a), mime: a.file.type || "application/octet-stream", filename: a.file.name, ...(caption ? { caption } : {}), ...(i === 0 && replyTo ? { replyTo: replyTo.id } : {}) } }),
           `${a.file.name} was not sent`);
         if (localUrl) setTimeout(() => URL.revokeObjectURL(localUrl), 30_000);
       }
     } finally { setSendingId(""); }
   }
 
+  const uploadIdOf = (a: Attachment) => { if (a.up.status !== "done") throw new Error("The file is not uploaded yet."); return a.up.uploadId; };
+
   async function sendVoice(blob: Blob, durationMs: number) {
     const chatId = selected, replyTo = replies[chatId] ?? null;
     setReplies((r) => ({ ...r, [chatId]: null }));
+    let stored: Promise<{ uploadId: string }> | null = null; // a retry sends the same stored recording again
+    const store = () => (stored ??= uploader.upload(blob).catch((e) => { stored = null; throw e; }));
     await deliver(chatId, { body: "", hasMedia: true, type: "ptt", replyTo, media: { mime: blob.type, filename: "", size: blob.size, duration: Math.round(durationMs / 1000), width: null, height: null, available: false } },
-      async () => api("/send-media", { method: "POST", body: { chatId, kind: "voice", mime: blob.type || "audio/ogg", filename: "voice-message", data: await toBase64(blob), duration: Math.round(durationMs / 1000), ...(replyTo ? { replyTo: replyTo.id } : {}) } }),
+      async () => api("/send-media", { method: "POST", body: { chatId, kind: "voice", uploadId: (await store()).uploadId, mime: blob.type || "audio/ogg", filename: "voice-message", duration: Math.round(durationMs / 1000), ...(replyTo ? { replyTo: replyTo.id } : {}) } }),
       "Voice message not sent");
   }
 
@@ -398,6 +397,8 @@ function AccountInbox({ plugin, api, session, status: first, account, many, want
     onDraft: (v) => { drafts.current[selected] = v; },
     onSend: (p) => void send(p),
     onSendVoice: (b, d) => void sendVoice(b, d),
+    onUpload: (file, o) => uploader.upload(file, o),
+    onDiscardUpload: (id) => uploader.discard(id),
     onTyping: (state) => { void api("/typing", { method: "POST", body: { chatId: selected, state } }).catch(() => undefined); },
     onLoadMore: () => void loadMore(),
     onMentions: (list) => { mentionList.current = list; },

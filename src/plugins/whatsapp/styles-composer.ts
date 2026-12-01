@@ -42,21 +42,57 @@ export const COMPOSER_CSS = `
 .wa-replyto{flex:1;min-width:0;padding:6px 12px 7px;border-left:4px solid var(--wa-qc);border-radius:8px;background:color-mix(in srgb,var(--wa-text) 6%,var(--wa-field))}
 .wa-replyto span{display:block;font-size:13px;line-height:18px;color:var(--wa-sub);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-.wa-tray{list-style:none;margin:0;padding:8px 8px 4px 0;display:flex;align-items:center;gap:8px;overflow-x:auto;scrollbar-width:thin}
-.wa-tray li{margin:0;padding:0;flex:none}
+/* preview area: as wide as the message field (it sits in the same column), so card, thumbnails and field share their left and right edges */
+.wa-fcol{flex:1;min-width:0;display:flex;flex-direction:column;gap:8px}
+.wa-fcol>.wa-cfield{flex:none}
+.wa-tray{display:flex;flex-direction:column;gap:2px;min-width:0}
+.wa-prev{position:relative;display:grid;place-items:center;box-sizing:border-box;height:min(260px,34vh);min-height:150px;border:1px solid var(--wa-line);border-radius:16px;background:var(--wa-field);overflow:hidden}
+.wa-prev img,.wa-prev video{display:block;width:100%;height:100%;object-fit:contain;background:color-mix(in srgb,var(--wa-text) 6%,transparent)}
+.wa-prev-doc{display:flex;flex-direction:column;align-items:center;gap:4px;max-width:100%;padding:16px;text-align:center}
+.wa-prev-ico{display:grid;place-items:center;width:64px;height:64px;margin-bottom:6px;border-radius:50%;background:color-mix(in srgb,var(--wa-text) 10%,transparent);color:var(--wa-icon)}
+.wa-prev-ico svg{width:32px;height:32px}
+.wa-prev-doc b{max-width:100%;font-size:15px;font-weight:500;line-height:20px;color:var(--wa-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wa-prev-doc>span:last-child{font-size:13px;line-height:18px;color:var(--wa-sub)}
+.wa-prev-state{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:12px;text-align:center;font-size:13.5px;line-height:18px;color:var(--wa-text);background:color-mix(in srgb,var(--wa-solid) 78%,transparent);-webkit-backdrop-filter:blur(2px);backdrop-filter:blur(2px)}
+.wa-prev-state>svg{width:28px;height:28px;color:var(--wa-danger)}
+.wa-prev-btns{display:flex;flex-wrap:wrap;justify-content:center;gap:8px}
+.wa-root .wa-prev-btn{display:inline-flex;align-items:center;gap:6px;height:32px;padding:0 14px;border:1px solid var(--wa-line);border-radius:999px;background:var(--wa-panel);color:var(--wa-text);font:inherit;font-size:13px;cursor:pointer;box-shadow:none}
+.wa-root .wa-prev-btn:hover{background:var(--wa-hover)}
+.wa-root .wa-prev-btn:focus-visible{outline:2px solid var(--wa-accent);outline-offset:1px}
+.wa-prev-btn svg{width:16px;height:16px}
+.wa-ring{position:relative;display:grid;place-items:center;width:56px;height:56px;color:var(--wa-text)}
+.wa-ring svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
+.wa-ring circle{fill:none;stroke-width:3}
+.wa-ring-bg{stroke:color-mix(in srgb,var(--wa-text) 18%,transparent)}
+.wa-ring-fg{stroke:var(--wa-accent);stroke-linecap:round}
+.wa-ring b{font-size:13px;font-weight:600;font-variant-numeric:tabular-nums}
+.wa-strip{list-style:none;margin:0;padding:8px 8px 4px 0;display:flex;align-items:center;gap:8px;overflow-x:auto;scrollbar-width:thin}
+.wa-strip li{margin:0;padding:0;flex:none}
 .wa-att{position:relative}
-.wa-att-thumb{width:72px;height:72px;border-radius:10px;overflow:hidden;background:var(--wa-active)}
+.wa-att-thumb{width:64px;height:64px;border-radius:10px;overflow:hidden;background:var(--wa-active)}
+.wa-att[data-active]{box-shadow:0 0 0 2px var(--wa-accent)}
+.wa-root .wa-att-sel{display:block;position:relative;width:100%;height:100%;padding:0;border:0;border-radius:inherit;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer;box-shadow:none}
+.wa-root .wa-att-sel:focus-visible{outline:2px solid var(--wa-accent);outline-offset:-2px}
 .wa-att-thumb img,.wa-att-thumb video{display:block;width:100%;height:100%;object-fit:cover}
 .wa-att-play{position:absolute;inset:0;display:grid;place-items:center;color:#fff;background:rgba(0,0,0,.22);pointer-events:none}
-.wa-att-play svg{width:26px;height:26px}
-.wa-tray .wa-att-chip{display:flex;align-items:center;gap:10px;height:56px;width:210px;max-width:70cqw;padding:0 18px 0 10px;border:1px solid var(--wa-line);border-radius:10px;background:var(--wa-field)}
+.wa-att-play svg{width:24px;height:24px}
+.wa-strip .wa-att-chip{height:56px;width:210px;max-width:70cqw;border:1px solid var(--wa-line);border-radius:10px;background:var(--wa-field)}
+.wa-strip .wa-att-chip .wa-att-sel{display:flex;align-items:center;gap:10px;padding:0 18px 0 10px}
+.wa-att-chip[data-state="error"]{border-color:var(--wa-danger)}
 .wa-att-ico{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:50%;background:color-mix(in srgb,var(--wa-text) 10%,transparent);color:var(--wa-icon)}
 .wa-att-ico svg{width:20px;height:20px}
 .wa-att-meta{min-width:0;display:flex;flex-direction:column}
 .wa-att-meta b{font-size:13.5px;font-weight:500;line-height:18px;color:var(--wa-text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wa-att-meta span{font-size:12px;line-height:16px;color:var(--wa-sub)}
+.wa-att-bar{position:absolute;left:1px;right:1px;bottom:1px;height:4px;border-radius:0 0 9px 9px;overflow:hidden;background:rgba(0,0,0,.28);pointer-events:none}
+.wa-att-bar i{display:block;height:100%;background:var(--wa-accent)}
+.wa-att-err{position:absolute;display:grid;place-items:center;pointer-events:none;color:var(--wa-danger)}
+.wa-att-err svg{width:16px;height:16px}
+.wa-att-thumb .wa-att-err{inset:0;background:rgba(0,0,0,.5);color:#fff}
+.wa-att-thumb .wa-att-err svg{width:22px;height:22px}
+.wa-att-chip .wa-att-err{right:8px;bottom:6px}
 .wa-root .wa-att-x{position:absolute;top:4px;right:4px;display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.6);color:#fff;cursor:pointer;box-shadow:none}
-/* a file card keeps its whole width for the name: the remove button is a badge on its corner, like on photo thumbnails */
+/* a file card keeps its whole width for the name: the remove button is a badge on its corner */
 .wa-att-chip .wa-att-x{top:-7px;right:-7px;width:22px;height:22px;background:var(--wa-panel);color:var(--wa-text);border:1px solid var(--wa-line);box-shadow:0 1px 3px rgba(0,0,0,.25)}
 .wa-att-chip .wa-att-x:hover{background:var(--wa-hover)}
 .wa-att-x::before{content:"";position:absolute;inset:-8px}
@@ -64,6 +100,8 @@ export const COMPOSER_CSS = `
 .wa-root .wa-att-add{display:grid;place-items:center;width:56px;height:56px;padding:0;border:1.5px dashed var(--wa-sub);border-radius:10px;background:transparent;color:var(--wa-icon);cursor:pointer;box-shadow:none}
 .wa-att-add:hover{background:var(--wa-hover)}
 .wa-att-add svg{width:24px;height:24px}
+.wa-actwrap{position:relative;flex:none;width:42px;height:42px}
+.wa-count{position:absolute;top:-5px;right:-5px;min-width:18px;height:18px;padding:0 5px;box-sizing:border-box;border-radius:9px;background:var(--wa-text);color:var(--wa-solid);font-size:11px;font-weight:600;line-height:18px;text-align:center;font-variant-numeric:tabular-nums;pointer-events:none;box-shadow:0 0 0 2px var(--wa-bar)}
 
 .wa-popover{position:absolute;z-index:6;background:var(--wa-pop);-webkit-backdrop-filter:var(--wa-pop-blur);backdrop-filter:var(--wa-pop-blur);color:var(--wa-text);border-radius:calc(var(--wa-radius) + 2px);box-shadow:0 0 0 1px var(--wa-line),0 8px 28px rgba(0,0,0,.28)}
 .wa-emoji{left:8px;bottom:calc(100% + 8px);width:min(380px,calc(100% - 16px));height:min(340px,55vh);display:flex;flex-direction:column;overflow:hidden;background:var(--wa-solid)}
@@ -100,6 +138,7 @@ export const COMPOSER_CSS = `
 .wa-drop{position:absolute;inset:0;z-index:20;display:grid;place-items:center;padding:14px;background:color-mix(in oklab,var(--wa-solid) 82%,transparent);pointer-events:none}
 .wa-drop>div{display:grid;place-items:center;align-content:center;gap:10px;width:100%;height:100%;border:2px dashed var(--wa-accent);border-radius:16px;color:var(--wa-accent-text);font-size:18px;font-weight:500}
 .wa-drop svg{width:40px;height:40px}
+.wa-drop b{font-weight:700}
 
 @media (prefers-reduced-motion:no-preference){
   .wa-ico{transition:opacity .16s ease,transform .16s ease}
@@ -114,10 +153,11 @@ export const COMPOSER_CSS = `
   .wa-bar{gap:4px}
   .wa-cfield{padding:0 12px}
   .wa-rec{padding:0 12px;gap:8px}
-  .wa-att-chip{width:170px}
+  .wa-strip .wa-att-chip{width:170px}
+  .wa-prev{height:min(200px,30vh)}
 }
 @media (forced-colors:active){
-  .wa-cfield,.wa-rec,.wa-popover,.wa-att-chip{border:1px solid CanvasText}
+  .wa-cfield,.wa-rec,.wa-popover,.wa-att-chip,.wa-prev{border:1px solid CanvasText}
   .wa-root .wa-action{border:1px solid ButtonText;background:ButtonFace;color:ButtonText}
   .wa-root .wa-action:disabled{color:GrayText;border-color:GrayText}
   .wa-cfield:focus-within{outline:2px solid Highlight}

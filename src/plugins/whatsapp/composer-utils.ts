@@ -1,9 +1,11 @@
 // Pure composer helpers (no React, no DOM): unit-tested in tests/composer.test.mjs.
 export type AttachmentKind = "image" | "video" | "audio" | "document";
 
-/** Our cap per file: the Floq plugin transport is JSON/base64 with a 5 MiB limit. */
-export const MAX_FILE_BYTES = 3.5 * 1024 * 1024;
+/** WhatsApp's own caps, enforced here before any bytes move: 100 MB for photos, videos and audio, 2 GB for documents. */
+export const MAX_MEDIA_BYTES = 100 * 1024 * 1024;
+export const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_FILES = 10;
+export const maxBytesFor = (kind: AttachmentKind): number => (kind === "document" ? MAX_DOCUMENT_BYTES : MAX_MEDIA_BYTES);
 
 export function kindOfFile(f: { type?: string; name?: string }): AttachmentKind {
   const t = (f.type ?? "").toLowerCase();
@@ -30,21 +32,46 @@ export function formatDuration(ms: number): string {
 export function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${Math.round(n / 1024)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
 }
 
-export const limitLabel = `${MAX_FILE_BYTES / 1024 / 1024} MB`;
+export const limitLabel = "100 MB for photos, videos and audio (documents up to 2 GB)";
 
 /** Splits picked files into the ones that fit (size and count) and human messages for the rest. */
-export function screenFiles(files: Array<{ name: string; size: number }>, already: number): { ok: number[]; errors: string[] } {
+export function screenFiles(files: Array<{ name: string; size: number; type?: string }>, already: number): { ok: number[]; errors: string[] } {
   const ok: number[] = [], errors: string[] = [];
   files.forEach((f, i) => {
-    if (f.size > MAX_FILE_BYTES) errors.push(`${f.name} is ${formatBytes(f.size)}; the limit is ${limitLabel} per file.`);
+    if (f.size > maxBytesFor(kindOfFile(f))) errors.push(`${f.name} is ${formatBytes(f.size)}; WhatsApp allows up to ${limitLabel}.`);
     else if (f.size === 0) errors.push(`${f.name} is empty.`);
     else if (already + ok.length >= MAX_FILES) { if (!errors.some((e) => e.startsWith("At most"))) errors.push(`At most ${MAX_FILES} files per message.`); }
     else ok.push(i);
   });
   return { ok, errors };
+}
+
+/**
+ * The files of a drop and how many folders came with it (a folder cannot be sent). Entries are read synchronously, as the browser only allows
+ * during the drop event; without entry support a nameless, typeless, empty "file" is taken for a folder.
+ */
+export function droppedFiles(dt: { items?: ArrayLike<{ kind: string; webkitGetAsEntry?: () => { isDirectory: boolean } | null; getAsFile: () => File | null }> | null; files?: ArrayLike<File> | null }): { files: File[]; folders: number } {
+  const files: File[] = [];
+  let folders = 0;
+  if (dt.items && dt.items.length) {
+    for (let i = 0; i < dt.items.length; i++) {
+      const it = dt.items[i];
+      if (it.kind !== "file") continue;
+      if (it.webkitGetAsEntry?.()?.isDirectory) { folders++; continue; }
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+    return { files, folders };
+  }
+  for (const f of Array.from(dt.files ?? [])) {
+    if (f.size === 0 && !f.type && !/\.[^./]+$/.test(f.name)) folders++;
+    else files.push(f);
+  }
+  return { files, folders };
 }
 
 export interface MentionCandidate { id: string; name: string; phone?: string }

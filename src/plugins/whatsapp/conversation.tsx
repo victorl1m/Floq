@@ -4,6 +4,8 @@ import { Button, Tooltip, TooltipContent, TooltipTrigger, resolvePluginIcon } fr
 import { chatPhoneDigits, chatTitle, subtitle, type Chat, type Message, type Quote } from "@whatsapp-shared/chat";
 import { Avatar } from "./avatar";
 import { Composer, type Attachment, type ComposerHandle } from "./composer";
+import { droppedFiles } from "./composer-utils";
+import { toast } from "@/plugins/kit";
 import { useAckRefresh } from "./ack-refresh";
 import { useWa } from "./context";
 import { IconAlert, IconArrowLeft, IconChecks, IconLock, IconSearch } from "./icons";
@@ -31,7 +33,8 @@ export function EmptyConversation({ session, account }: { session: string; accou
 export type MessageAction = "react" | "star" | "pin" | "delete" | "forward" | "info" | "vote" | "retry" | "discard";
 export interface ConversationHandlers {
   onReply(m: Message): void; onCancelReply(): void; onEdit(m: Message): void; onCancelEdit(): void; onBack(): void; onRetry(): void; onDraft(v: string): void;
-  onSend(p: { text: string; attachments: Attachment[] }): void; onSendVoice(blob: Blob, durationMs: number): void; onTyping(state: "composing" | "recording" | "paused"): void;
+  onSend(p: { text: string; attachments: Attachment[] }): void; onSendVoice(blob: Blob, durationMs: number): void;
+  onUpload(file: File, options: { signal: AbortSignal; onProgress: (loaded: number, total: number) => void }): Promise<{ uploadId: string }>; onDiscardUpload(uploadId: string): void; onTyping(state: "composing" | "recording" | "paused"): void;
   onLoadMore(): void; onMentions(list: { id: string; name: string; phone?: string }[]): void;
   onAction(action: MessageAction, m: Message, arg?: unknown): void | Promise<void>;
   onExtraSend(kind: "poll" | "location" | "contact", body: Record<string, unknown>): Promise<boolean>;
@@ -84,7 +87,13 @@ export function Conversation({ chat, messages, hasMore, error, now, draft, sendi
     onDragEnter: (e: DragEvent) => { if (hasFiles(e)) { depth.current++; setDragging(true); } },
     onDragOver: (e: DragEvent) => { if (hasFiles(e)) e.preventDefault(); },
     onDragLeave: (e: DragEvent) => { if (hasFiles(e) && --depth.current <= 0) { depth.current = 0; setDragging(false); } },
-    onDrop: (e: DragEvent) => { if (!hasFiles(e)) return; e.preventDefault(); depth.current = 0; setDragging(false); composer.current?.addFiles(Array.from(e.dataTransfer.files)); },
+    onDrop: (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); depth.current = 0; setDragging(false);
+      const { files, folders } = droppedFiles(e.dataTransfer);
+      if (folders) toast.error(folders === 1 ? "A folder cannot be sent" : `${folders} folders cannot be sent`, { description: "Drop the files themselves, or zip the folder first." });
+      if (files.length) composer.current?.addFiles(files);
+    },
   } : {};
   return (
     <section className="wa-pane wa-chat-pane" aria-label="Conversation" {...dnd}>
@@ -118,10 +127,10 @@ export function Conversation({ chat, messages, hasMore, error, now, draft, sendi
       ) : (
         <MessageLog ref={log} key={chat.chatId} chat={chat} messages={messages} now={now} hasMore={hasMore} onLoadMore={onLoadMore} onReply={onReply} onEdit={onEdit} onAction={onAction} />
       )}
-      <Composer ref={composer} draft={draft} onChange={h.onDraft} onSend={h.onSend} onSendVoice={h.onSendVoice} onTyping={h.onTyping} onExtra={setDialog}
+      <Composer ref={composer} draft={draft} onChange={h.onDraft} onSend={h.onSend} onSendVoice={h.onSendVoice} onUpload={h.onUpload} onDiscardUpload={h.onDiscardUpload} onTyping={h.onTyping} onExtra={setDialog}
         features={{ media: features.media, voice: features.voice, poll: features.poll, location: features.location, contact: features.contact }}
         mentions={mentions} sending={sending} placeholder="Type a message" focusToken={focusToken} chat={chat} reply={reply} onCancelReply={h.onCancelReply} editing={editing} onCancelEdit={h.onCancelEdit} />
-      {dragging && <div className="wa-drop" aria-hidden="true"><div><IconPlus />Drop files to send</div></div>}
+      {dragging && <div className="wa-drop" aria-hidden="true"><div><IconPlus /><span>Drop to send to <b>{name}</b></span></div></div>}
       <PollDialog open={dialog === "poll"} onOpenChange={(o) => !o && setDialog("")} onCreate={async (p) => { if (await h.onExtraSend("poll", { ...p })) setDialog(""); }} />
       <LocationDialog open={dialog === "location"} onOpenChange={(o) => !o && setDialog("")} onSend={async (p) => { if (await h.onExtraSend("location", { ...p })) setDialog(""); }} />
       <ContactDialog open={dialog === "contact"} onOpenChange={(o) => !o && setDialog("")} onSend={async (contacts) => { if (await h.onExtraSend("contact", { contacts })) setDialog(""); }} />

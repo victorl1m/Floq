@@ -1,7 +1,8 @@
 // The WAHA plugin composer (WhatsApp-Web-style message bar), driven in the real inbox from the built-in WhatsApp UI (src/plugins/whatsapp): mic/send morph, growth, Enter/IME,
 // emoji picker, attach menu + tray, paste, drop, size cap, voice notes (fake microphone), reply/edit bars, mentions, 360px width, light and dark.
 // WAHA_SHOTS=dir  (default: the Artifacts folder)
-import { mkdirSync } from 'node:fs';
+import { closeSync, ftruncateSync, mkdirSync, mkdtempSync, openSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 
@@ -194,7 +195,7 @@ for (const theme of ['light', 'dark']) {
     test('drop: overlay over the pane, files land in the tray', async ({ page }) => {
       await open(page, 'Marina Costa', theme);
       await filePayload(page, [{ name: 'contrato.pdf', type: 'application/pdf', data: [1, 2, 3, 4] }], { type: 'drop', sel: '.wa-chat-pane' });
-      await expect(page.getByText('Drop files to send')).toBeVisible();
+      await expect(page.getByText('Drop to send to Marina Costa')).toBeVisible();
       const pane = await page.locator('.wa-chat-pane').boundingBox(), over = await page.locator('.wa-drop').boundingBox();
       expect(over).toEqual(pane);
       await shot(page, theme, 'drop');
@@ -202,18 +203,22 @@ for (const theme of ['light', 'dark']) {
         const dt = (window as unknown as { __dropDt: DataTransfer }).__dropDt;
         document.querySelector('.wa-chat-pane')!.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
       });
-      await expect(page.getByText('Drop files to send')).toBeHidden();
+      await expect(page.getByText('Drop to send to Marina Costa')).toBeHidden();
       await expect(page.locator('.wa-att-chip')).toContainText('contrato.pdf');
     });
 
-    test('files over 3.5 MiB are refused with a toast naming the file and the limit', async ({ page }) => {
+    test('files over the WhatsApp limit (100 MB media) are refused with a toast naming the file and the limit', async ({ page }) => {
       await open(page, 'Marina Costa', theme);
       await page.getByRole('button', { name: 'Attach', exact: true }).click();
+      const bigVideo = path.join(mkdtempSync(path.join(tmpdir(), 'waha-big-')), 'filme-grande.mp4');
+      const fd = openSync(bigVideo, 'w'); ftruncateSync(fd, 101 * 1024 * 1024); closeSync(fd); // sparse: nothing is written
       const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.getByRole('menuitem', { name: 'Document' }).click()]);
-      await chooser.setFiles([{ name: 'filme-grande.mp4', mimeType: 'video/mp4', buffer: Buffer.alloc(4 * 1024 * 1024) }, { name: 'ok.txt', mimeType: 'text/plain', buffer: Buffer.from('hello') }]);
+      const okTxt = path.join(path.dirname(bigVideo), 'ok.txt'); writeFileSync(okTxt, 'hello');
+      await chooser.setFiles([bigVideo, okTxt]);
       const toast = page.locator('[data-sonner-toast]').first();
       await expect(toast).toContainText('filme-grande.mp4');
-      await expect(toast).toContainText('3.5 MB');
+      await expect(toast).toContainText('101.0 MB');
+      await expect(toast).toContainText('100 MB for photos, videos and audio');
       await expect(page.locator('.wa-att')).toHaveCount(1);
       await expect(page.locator('.wa-att-chip')).toContainText('ok.txt');
     });

@@ -144,6 +144,10 @@ export const MORE_CSS = `
 .wa-sc-drop b{color:var(--wa-text);font-weight:500;font-size:15px}
 .wa-sc-media{display:grid;place-items:center;height:240px;border-radius:14px;overflow:hidden;background:#0a0a0c}
 .wa-sc-media img,.wa-sc-media video{max-width:100%;max-height:100%;object-fit:contain}
+.wa-sc-up{position:relative;display:flex;align-items:center;min-height:28px;padding:0 10px;border-radius:8px;overflow:hidden;background:color-mix(in srgb,var(--wa-text) 8%,transparent);font-size:12.5px;color:var(--wa-text)}
+.wa-sc-up i{position:absolute;left:0;top:0;bottom:0;background:color-mix(in srgb,var(--wa-accent) 35%,transparent)}
+.wa-sc-up span{position:relative}
+.wa-sc-up-err{justify-content:space-between;color:var(--wa-danger)}
 .wa-sc-cap{display:flex;align-items:center;gap:8px}
 .wa-sc-cap input{flex:1;min-width:0}
 

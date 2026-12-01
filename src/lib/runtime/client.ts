@@ -89,6 +89,8 @@ function skillFileParams(skill: { scope: string; projectId?: string | null; prov
 
 import type { CatchUp, ProjectAutomation, ProjectTask, ProjectTaskEvent, ProjectTaskSettings, Schedule, TaskPriority } from "@/lib/project-tasks";
 
+export interface PluginUploadResult { uploadId: string; size: number; filename: string; mime: string; expiresAt?: number | string }
+
 export class RuntimeError extends Error {
   readonly status: number;
   readonly code: string;
@@ -694,6 +696,49 @@ export class RuntimeClient {
     // Defense in depth: a plugin path must stay under /api/ and never reach core routes with the user's token.
     if (/(^|[/\\])\.\.?([/\\?#]|$)|%2e|%2f|%5c|\/\/|\\/i.test(path)) throw new Error("Invalid plugin path");
     return this.call<T>(init.method ?? "GET", `/v1/plugins/${encodeURIComponent(id)}/api${path.startsWith("/") ? path : "/" + path}`, init.body);
+  }
+
+  /**
+   * Streams one file to a plugin's pending-upload store (POST /v1/plugins/<id>/upload, raw bytes, any size) and resolves its `uploadId`, which a plugin
+   * route then takes instead of the bytes. XHR, because fetch cannot report upload progress. Aborting `signal` cancels the transfer.
+   */
+  pluginUpload(id: string, file: Blob & { name?: string }, options: { signal?: AbortSignal; onProgress?: (loaded: number, total: number) => void } = {}): Promise<PluginUploadResult> {
+    const { signal, onProgress } = options;
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) return reject(new RuntimeError(0, "aborted", "Upload cancelled"));
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${this.baseUrl}/v1/plugins/${encodeURIComponent(id)}/upload`);
+      if (this.token) xhr.setRequestHeader("Authorization", "Bearer " + this.token);
+      if (this.organizationId) xhr.setRequestHeader("X-Floq-Organization", this.organizationId);
+      xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+      xhr.setRequestHeader("X-Floq-Filename", encodeURIComponent(file.name ?? "file"));
+      xhr.responseType = "text";
+      const onAbort = () => xhr.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const done = () => signal?.removeEventListener("abort", onAbort);
+      xhr.upload.onprogress = (event) => onProgress?.(event.loaded, event.lengthComputable ? event.total : file.size);
+      xhr.onerror = () => { done(); reject(new RuntimeError(0, "network", "Runtime unreachable or the connection dropped during upload")); };
+      xhr.ontimeout = () => { done(); reject(new RuntimeError(408, "timeout", "The upload timed out")); };
+      xhr.onabort = () => { done(); reject(new RuntimeError(0, "aborted", "Upload cancelled")); };
+      xhr.onload = () => {
+        done();
+        let data: (Partial<PluginUploadResult> & { error?: { code?: string; message?: string } | string; message?: string }) | null = null;
+        try { data = xhr.responseText ? JSON.parse(xhr.responseText) : null; } catch { data = null; }
+        if (xhr.status >= 200 && xhr.status < 300 && data?.uploadId) {
+          onProgress?.(file.size, file.size);
+          return resolve({ uploadId: data.uploadId, size: data.size ?? file.size, filename: data.filename ?? file.name ?? "", mime: data.mime ?? file.type, expiresAt: data.expiresAt });
+        }
+        if (xhr.status === 401 && this.token) this.onUnauthorized?.();
+        const error = typeof data?.error === "object" ? data.error : null;
+        reject(new RuntimeError(xhr.status, error?.code ?? "http_" + xhr.status, error?.message ?? data?.message ?? (typeof data?.error === "string" ? data.error : xhr.status === 413 ? "File is too large for the server or its proxy" : xhr.statusText || "Upload failed")));
+      };
+      xhr.send(file);
+    });
+  }
+
+  /** Drops a pending plugin upload that will not be sent. Best effort: a failure only means it expires on its own. */
+  async pluginUploadDelete(id: string, uploadId: string): Promise<void> {
+    await this.call<void>("DELETE", `/v1/plugins/${encodeURIComponent(id)}/upload/${encodeURIComponent(uploadId)}`);
   }
 
   /**

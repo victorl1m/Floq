@@ -74,10 +74,11 @@ export const BUBBLES_CSS = `
 .wa-react:focus-visible{outline:2px solid var(--wa-accent);outline-offset:1px}
 
 /* media */
-.wa-has-media{padding:3px 3px 7px}
-.wa-has-media .wa-sender,.wa-has-media .wa-fwd{padding:2px 6px 0}
+/* a photo or video sets the width of its bubble; the caption wraps to it, so media, quote, caption and the time under it share the same left and right edges */
+.wa-has-media{width:min-content;padding:6px 6px 7px}
+.wa-has-media .wa-sender,.wa-has-media .wa-fwd{padding:2px 0 0}
 .wa-has-media .wa-quote{width:auto;min-width:0;margin:0 0 4px}
-.wa-has-media .wa-caption{padding:4px 6px 0}
+.wa-has-media .wa-caption{padding:6px 0 0}
 .wa-b-media{padding:3px}
 .wa-b-media .wa-stamp-over{bottom:8px}
 .wa-img{position:relative;overflow:hidden;border-radius:6px;background:color-mix(in srgb,var(--wa-text) 8%,transparent)}

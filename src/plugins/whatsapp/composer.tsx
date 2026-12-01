@@ -1,8 +1,8 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { toast } from "@/plugins/kit";
 import { quoteAuthor, quoteText, type Chat, type Quote } from "@whatsapp-shared/chat";
-import { AttachmentTray, makeAttachment, revokeAttachment, type Attachment } from "./attachments";
-import { applyMention, filterMentions, formatDuration, insertAtCursor, mentionQuery, screenFiles, type MentionCandidate } from "./composer-utils";
+import { AttachmentTray, makeAttachment, revokeAttachment, type Attachment, type UploadState } from "./attachments";
+import { MAX_FILES, applyMention, filterMentions, formatDuration, insertAtCursor, mentionQuery, screenFiles, type MentionCandidate } from "./composer-utils";
 import { EmojiPicker } from "./emoji-picker";
 import { IconCheck, IconFile, IconSend, IconX, Spinner } from "./icons";
 import { IconCamera, IconContact, IconDocument, IconImage, IconMic, IconPencil, IconPin, IconPlus, IconPoll, IconSmile, IconTrash } from "./icons-composer";
@@ -12,7 +12,7 @@ import { startVoice, voiceSupported, type VoiceSession } from "./voice-recorder"
 
 export type { Attachment } from "./attachments";
 export type { AttachmentKind } from "./composer-utils";
-export { MAX_FILE_BYTES, formatDuration, kindOfFile, mentionsIn, insertAtCursor } from "./composer-utils";
+export { MAX_DOCUMENT_BYTES, MAX_MEDIA_BYTES, droppedFiles, formatDuration, kindOfFile, mentionsIn, insertAtCursor } from "./composer-utils";
 
 export interface ComposerFeatures { media: boolean; voice: boolean; poll: boolean; location: boolean; contact: boolean }
 export interface ComposerHandle { addFiles(files: File[] | FileList): void; focus(): void }
@@ -27,6 +27,10 @@ export interface ComposerProps {
   /** Text alone, or attachments with the text as caption (the parent puts it on the first one). */
   onSend(payload: { text: string; attachments: Attachment[] }): void;
   onSendVoice(blob: Blob, durationMs: number): void;
+  /** Streams a file to the runtime as soon as it is attached; resolves the id the send route takes. */
+  onUpload(file: File, options: { signal: AbortSignal; onProgress: (loaded: number, total: number) => void }): Promise<{ uploadId: string }>;
+  /** An uploaded file that will not be sent (removed, or the composer went away). */
+  onDiscardUpload(uploadId: string): void;
   onTyping?(state: "composing" | "recording" | "paused"): void;
   onExtra?(kind: "poll" | "location" | "contact"): void;
   features: ComposerFeatures;
@@ -54,6 +58,10 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const attRef = useRef(attachments);
   attRef.current = attachments;
+  const [activeId, setActiveId] = useState("");
+  const jobs = useRef(new Map<string, AbortController>());
+  const upload = useRef({ start: p.onUpload, discard: p.onDiscardUpload });
+  upload.current = { start: p.onUpload, discard: p.onDiscardUpload };
   const [popover, setPopover] = useState<null | "emoji" | "attach">(null);
   const [cursor, setCursor] = useState(0);
   const [dismissedAt, setDismissedAt] = useState(-1);
@@ -70,7 +78,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const voiceOk = features.voice && !voiceBlocked && voiceSupported();
   const hasContent = !!value.trim() || attachments.length > 0;
   const mode: "mic" | "send" | "check" = editing ? "check" : hasContent ? "send" : voiceOk ? "mic" : "send";
-  const canSend = !disabled && !sending && hasContent;
+  const uploading = attachments.some((a) => a.up.status === "uploading"), uploadFailed = attachments.some((a) => a.up.status === "error");
+  const canSend = !disabled && !sending && hasContent && !uploading && !uploadFailed;
   const recording = rec !== null && rec !== "starting";
 
   // typing signals
@@ -92,6 +101,27 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   };
 
   const focus = useCallback(() => { ta.current?.focus(); }, []);
+  const patchUpload = useCallback((id: string, up: UploadState) => setAttachments((list) => list.map((a) => (a.id === id ? { ...a, up } : a))), []);
+  /** Uploads start the moment a file is attached; progress lands on the attachment, an abort (remove, cancel) stops the transfer. */
+  const startUpload = useCallback((a: Attachment) => {
+    const ctl = new AbortController();
+    jobs.current.set(a.id, ctl);
+    patchUpload(a.id, { status: "uploading", pct: 0 });
+    let last = -1;
+    upload.current.start(a.file, { signal: ctl.signal, onProgress: (loaded, total) => {
+      const pct = total > 0 ? Math.min(99, Math.floor((loaded / total) * 100)) : 0;
+      if (pct !== last) { last = pct; patchUpload(a.id, { status: "uploading", pct }); }
+    } }).then((r) => {
+      if (jobs.current.get(a.id) === ctl) jobs.current.delete(a.id);
+      if (ctl.signal.aborted || !attRef.current.some((x) => x.id === a.id)) { upload.current.discard(r.uploadId); return; } // removed while the last bytes were in flight
+      patchUpload(a.id, { status: "done", uploadId: r.uploadId });
+    }, (e: unknown) => {
+      if (jobs.current.get(a.id) === ctl) jobs.current.delete(a.id);
+      if (ctl.signal.aborted) return;
+      const known = (e as { status?: number } | null)?.status;
+      patchUpload(a.id, { status: "error", message: e instanceof Error && known ? e.message : "The upload was interrupted. Check your connection and retry." });
+    });
+  }, [patchUpload]);
   const addFiles = useCallback((input: File[] | FileList) => {
     const files = Array.from(input);
     if (!files.length || disabled || !features.media || editing) return;
@@ -99,17 +129,33 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     for (const msg of errors) toast.error("File not attached", { description: msg });
     if (!ok.length) return;
     const made = ok.map((i) => makeAttachment(files[i]));
+    attRef.current = [...attRef.current, ...made];
     setAttachments((a) => [...a, ...made]);
+    setActiveId(made[0].id);
+    made.forEach(startUpload);
     setPopover(null);
     requestAnimationFrame(focus);
-  }, [disabled, features.media, editing, focus]);
+  }, [disabled, features.media, editing, focus, startUpload]);
   useImperativeHandle(ref, () => ({ addFiles, focus }), [addFiles, focus]);
 
   const removeAttachment = (id: string) => {
-    setAttachments((a) => { const gone = a.find((x) => x.id === id); if (gone) revokeAttachment(gone); return a.filter((x) => x.id !== id); });
+    const gone = attRef.current.find((x) => x.id === id);
+    if (gone) {
+      jobs.current.get(id)?.abort();
+      jobs.current.delete(id);
+      if (gone.up.status === "done") upload.current.discard(gone.up.uploadId);
+      revokeAttachment(gone);
+    }
+    attRef.current = attRef.current.filter((x) => x.id !== id);
+    setAttachments((a) => a.filter((x) => x.id !== id));
     focus();
   };
-  useEffect(() => () => { attRef.current.forEach(revokeAttachment); }, []);
+  const retryUpload = (id: string) => { const a = attRef.current.find((x) => x.id === id); if (a) startUpload(a); };
+  // Leaving with files that were never sent: stop what is still moving and drop what is already stored.
+  useEffect(() => () => {
+    jobs.current.forEach((c) => c.abort());
+    attRef.current.forEach((a) => { revokeAttachment(a); if (a.up.status === "done") upload.current.discard(a.up.uploadId); });
+  }, []);
   useEffect(() => () => { clearTimeout(typing.current.timer); if (typeof recRef.current === "object" && recRef.current) recRef.current.cancel(); }, []);
 
   // grow with the text up to the CSS max-height, then scroll
@@ -190,6 +236,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
     setPopover(null);
     p.onSend(payload);
     if (!editing) onChange("");
+    attRef.current = []; // handed over: the send owns the stored files now
     setAttachments([]);
     setTimeout(() => payload.attachments.forEach(revokeAttachment), 0);
     focus();
@@ -283,6 +330,9 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
   const choose = (open: () => void) => { setPopover(null); open(); };
   const author = reply ? quoteAuthor(reply, chat) : "";
   const placeholder = attachments.length ? "Add a caption" : p.placeholder;
+  const tray = <AttachmentTray items={attachments} activeId={activeId} onSelect={setActiveId} onRemove={removeAttachment} onRetry={retryUpload} onAdd={attachments.length < MAX_FILES && !disabled ? () => mediaIn.current?.click() : undefined} />;
+  const sendLabel = mode === "mic" ? "Record voice message" : mode === "check" ? "Save edit" : attachments.length > 1 ? `Send ${attachments.length} files` : "Send message";
+  const sendHint = uploading ? "Wait for the upload to finish" : uploadFailed ? "Retry or remove the file that failed" : undefined;
 
   return (
     <div ref={rootEl} className="wa-composer" data-recording={recording || undefined} data-disabled={disabled || undefined} onKeyDown={onRecKey}>
@@ -308,8 +358,7 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
           <button type="button" className="wa-cbtn" aria-label="Cancel edit" onClick={p.onCancelEdit}><IconX /></button>
         </div>
       )}
-      <AttachmentTray items={attachments} onRemove={removeAttachment} onAdd={attachments.length < 10 && !disabled ? () => mediaIn.current?.click() : undefined} />
-
+      {recording && tray}
       {recording ? (
         <div className="wa-bar wa-recbar">
           <button type="button" className="wa-cbtn wa-rec-cancel" aria-label="Cancel recording" onClick={cancelRec}><IconTrash /></button>
@@ -336,6 +385,8 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               )}
             </div>
           )}
+          <div className="wa-fcol">
+          {tray}
           <div className="wa-cfield">
             <textarea ref={ta} rows={1} value={value} maxLength={4096} disabled={disabled} placeholder={placeholder} aria-label={editing ? "Edit message" : reply ? `Reply to ${author}` : "Message"}
               aria-autocomplete={mentions.length ? "list" : undefined} aria-activedescendant={mentionList.length ? "wa-mention-" + mentionIdx : undefined}
@@ -344,13 +395,17 @@ export const Composer = forwardRef<ComposerHandle, ComposerProps>(function Compo
               onBlur={pauseTyping}
               onKeyDown={onKeyDown} onPaste={onPaste} />
           </div>
-          <button type="button" className="wa-action" data-mode={mode} aria-label={mode === "mic" ? "Record voice message" : mode === "check" ? "Save edit" : "Send message"}
-            disabled={disabled || (mode !== "mic" && !canSend)} aria-disabled={disabled || (mode !== "mic" && !canSend) || undefined}
-            onMouseDown={(e) => { if (mode !== "mic") e.preventDefault(); }}
-            onClick={() => (mode === "mic" ? void startRec() : submit())}>
-            <span className="wa-ico wa-ico-mic"><IconMic /></span>
-            <span className="wa-ico wa-ico-send">{sending ? <Spinner /> : mode === "check" ? <IconCheck /> : <IconSend />}</span>
-          </button>
+          </div>
+          <span className="wa-actwrap">
+            <button type="button" className="wa-action" data-mode={mode} aria-label={sendLabel} title={mode !== "mic" ? sendHint : undefined}
+              disabled={disabled || (mode !== "mic" && !canSend)} aria-disabled={disabled || (mode !== "mic" && !canSend) || undefined}
+              onMouseDown={(e) => { if (mode !== "mic") e.preventDefault(); }}
+              onClick={() => (mode === "mic" ? void startRec() : submit())}>
+              <span className="wa-ico wa-ico-mic"><IconMic /></span>
+              <span className="wa-ico wa-ico-send">{sending ? <Spinner /> : mode === "check" ? <IconCheck /> : <IconSend />}</span>
+            </button>
+            {attachments.length > 1 && mode === "send" && <span className="wa-count" aria-hidden="true">{attachments.length}</span>}
+          </span>
         </div>
       )}
       <input ref={mediaIn} type="file" hidden multiple accept="image/*,video/*" tabIndex={-1} aria-hidden="true" onChange={(e) => { addFiles(e.target.files ?? []); e.target.value = ""; }} />

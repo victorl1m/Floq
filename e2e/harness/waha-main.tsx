@@ -8,6 +8,7 @@
 //   ?accounts=2|3          several WhatsApp accounts attached (default: one); two more WAHA sessions can always be attached
 //   ?import=running|done|failed   history import state at the start (running waits at 34 of 120 chats until __fake.of(session).importTick(n));  ?willImport=0;  ?historyError=text
 //   ?shell=1               the real host shell: the app's sidebar (ui/sidebar) beside the .workspace-frame, as App.tsx lays them out (implies frame=1)
+//   ?uploadBase=URL        send the pending uploads (POST /v1/plugins/<id>/upload) to a real server (e2e/harness/waha-upload-server.ts) instead of keeping them in memory
 //   ?bare=1                do not load the app stylesheet at all: proves the plugin's own stylesheet carries its layout
 import React from "react";
 import ReactDOM from "react-dom/client";
@@ -22,6 +23,7 @@ import type { PluginInfo } from "@/lib/runtime/types";
 import type { UiPluginDefinition } from "@/plugins/sdk";
 import "@/plugins/shared-runtime";
 import { createFake } from "./waha-fake";
+import { uploadHarness } from "./waha-upload-fake";
 
 const params = new URLSearchParams(location.search);
 if (params.get("theme") === "dark") document.documentElement.classList.add("dark");
@@ -37,7 +39,8 @@ if (params.get("bare") !== "1") await import("@/index.css");
 else document.body.style.margin = "0";
 
 const fake = createFake({ state: params.get("state") ?? "ok", engine: params.get("engine") ?? "WEBJS", accounts: Number(params.get("accounts") ?? 1), import: params.get("import") ?? undefined, willImport: params.get("willImport") !== "0", historyError: params.get("historyError") ?? undefined, emit: (name, data) => dispatchPluginFrame({ type: "plugin", pluginId: "waha", name, data }) });
-const client = { pluginFetch: (_id: string, path: string, init?: { method?: string; body?: unknown }) => fake.fetch(path, init) };
+const uploads = uploadHarness(fake, params.get("uploadBase"));
+const client = { pluginFetch: (_id: string, path: string, init?: { method?: string; body?: unknown }) => uploads.pluginFetch(path, init), pluginUpload: uploads.pluginUpload, pluginUploadDelete: uploads.pluginUploadDelete };
 Object.assign(window, { __calls: fake.calls, __incoming: fake.incoming, __fake: fake });
 
 // The integration's UI is part of the app now (src/plugins/whatsapp): imported like the app imports it, no package, no Blob.
