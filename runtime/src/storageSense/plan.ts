@@ -28,7 +28,7 @@ export interface StorageSenseConfig {
   lowSpacePercent: number;
 }
 
-export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 14, lowSpacePercent: 10 };
+export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 14, lowSpacePercent: 15 };
 
 export type ReasonCode =
   | "eligible"
@@ -205,7 +205,23 @@ export interface StorageSenseReport {
   freedBytes: number;
   freePercentBefore: number | null;
   counts: { removed: number; kept: number; failed: number; attention: number };
+  /** Everything the run looked at (before the entry list is trimmed). */
+  scanned?: number;
+  /** Per category: what was (or, in a preview, would be) removed, with sizes. Kept even when the entry list is trimmed. */
+  byCategory?: Partial<Record<Category, { count: number; bytes: number }>>;
   entries: ReportEntry[];
+}
+
+/** Sums removed / would-remove entries per category. */
+export function summarizeByCategory(entries: ReportEntry[]): NonNullable<StorageSenseReport["byCategory"]> {
+  const out: NonNullable<StorageSenseReport["byCategory"]> = {};
+  for (const e of entries) {
+    if (e.action !== "removed" && e.action !== "would-remove") continue;
+    const slot = (out[e.category] ??= { count: 0, bytes: 0 });
+    slot.count++;
+    slot.bytes += e.bytes ?? 0;
+  }
+  return out;
 }
 
 /** Notification text, or null when there is nothing worth interrupting the user for. */

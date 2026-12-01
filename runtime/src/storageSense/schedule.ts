@@ -1,4 +1,4 @@
-import { DAY_MS, DEFAULT_CONFIG, type StorageSenseConfig } from "./plan.js";
+import { CATEGORIES, DAY_MS, DEFAULT_CONFIG, type Category, type StorageSenseConfig } from "./plan.js";
 
 export type Mode = "off" | "report" | "clean";
 export const HOUR_MS = 3600 * 1000;
@@ -6,6 +6,22 @@ export const HOUR_MS = 3600 * 1000;
 function days(v: unknown, dflt: number, max = 3650): number {
   if (typeof v !== "number" || !Number.isFinite(v)) return dflt;
   return Math.min(Math.max(Math.floor(v), 0), max);
+}
+
+const CATEGORY_KEY: Record<Category, keyof StorageSenseConfig> = { worktree: "worktreeDays", branch: "branchDays", scratchpad: "scratchpadDays", build: "buildDays", attachment: "attachmentDays", tmp: "tmpDays" };
+
+/** The config with every category outside `only` switched off (0 days). A category that is already off stays off. */
+export function restrictConfig(config: StorageSenseConfig, only: readonly string[] | undefined): StorageSenseConfig {
+  if (!only) return config;
+  const next = { ...config };
+  for (const c of CATEGORIES) if (!only.includes(c)) (next as Record<string, number>)[CATEGORY_KEY[c]] = 0;
+  return next;
+}
+
+/** When the next automatic run is due; null when automatic runs are off. */
+export function nextRunAt(input: { now: number; mode: Mode; lastRunAt: number | null }): number | null {
+  if (input.mode === "off") return null;
+  return input.lastRunAt === null ? input.now : Math.max(input.now, input.lastRunAt + DAY_MS);
 }
 
 /** Saved plugin settings -> an effective, clamped config. Unset or invalid values fall back to the defaults; 0 turns a category off. */
@@ -29,7 +45,8 @@ export function effectiveConfig(settings: Record<string, unknown>): { mode: Mode
  * Which trigger (if any) is due: a daily run, or an extra run when free space is below the threshold (at most hourly, so a full
  * disk that cleanup cannot fix does not make it loop). Like Windows Storage Sense, whose cadence is "daily" or "when disk space is low".
  */
-export function dueTrigger(input: { now: number; lastRunAt: number | null; freePercent: number | null; lowSpacePercent: number }): "schedule" | "low-space" | null {
+export function dueTrigger(input: { now: number; lastRunAt: number | null; freePercent: number | null; lowSpacePercent: number; /** Last start of an automatic run, successful or not: a failing run is retried at most hourly. */ lastAttemptAt?: number | null }): "schedule" | "low-space" | null {
+  if (input.lastAttemptAt != null && input.now - input.lastAttemptAt < HOUR_MS) return null;
   const since = input.lastRunAt === null ? Infinity : input.now - input.lastRunAt;
   if (since >= DAY_MS) return "schedule";
   if (input.lowSpacePercent > 0 && input.freePercent !== null && input.freePercent < input.lowSpacePercent && since >= HOUR_MS) return "low-space";

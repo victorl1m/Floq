@@ -2,7 +2,7 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertCanDelete, defaultBranch, deleteWorktree, inspectWorktree, parseWorktrees, type RunGit } from "../worktreeDelete.js";
 import { safeRelative } from "../shard.js";
-import { decideBranch, decideFs, decideWorktree, isFloqBranch, isManagedWorktreePath, trimEntries, type BranchCandidate, type Decision, type ReportEntry, type StorageSenseConfig, type StorageSenseReport, type WorktreeCandidate } from "./plan.js";
+import { summarizeByCategory, decideBranch, decideFs, decideWorktree, isFloqBranch, isManagedWorktreePath, trimEntries, type BranchCandidate, type Decision, type ReportEntry, type StorageSenseConfig, type StorageSenseReport, type WorktreeCandidate } from "./plan.js";
 import { removeFsEntry, scanFs } from "./scan.js";
 
 export interface SessionRow { id: string; workspaceId: string | null; state: string; lastActiveMs: number }
@@ -22,9 +22,14 @@ export interface StorageSenseHost {
   withActivity<T>(userId: string, fn: () => Promise<T>): Promise<T>;
   markWorkspaceUnavailable(userId: string, projectId: string, workspaceId: string): Promise<void>;
   freePercent(userId: string): Promise<number | null>;
+  disk(userId: string): Promise<{ totalBytes: number; freeBytes: number } | null>;
 }
 
-export interface RunOptions { dryRun: boolean; trigger: StorageSenseReport["trigger"]; budgetMs?: number; now?: number }
+export interface RunOptions { dryRun: boolean; trigger: StorageSenseReport["trigger"]; budgetMs?: number; now?: number; /** Hard cap on the whole run, including git and filesystem calls that hang (e.g. a stuck mount). Default budget + 60 s. */ hardTimeoutMs?: number }
+
+export class StorageSenseTimeout extends Error {
+  constructor(ms: number) { super(`Storage Sense stopped after ${Math.round(ms / 1000)} s without finishing (a git command or the filesystem is not responding)`); this.name = "StorageSenseTimeout"; }
+}
 
 const LIVE = new Set(["running", "starting", "sleeping"]);
 const DEFAULT_BUDGET_MS = 90_000;
@@ -42,7 +47,8 @@ async function unmergedPatches(run: RunGit, cwd: string, base: string | null, ti
 }
 
 export class StorageSense {
-  private readonly running = new Set<string>();
+  private readonly running = new Map<string, symbol>();
+  isRunning(userId: string): boolean { return this.running.has(userId); }
   constructor(private readonly host: StorageSenseHost) {}
 
   /** One cleanup pass for one user. Never throws for a single bad item; concurrent runs for a user are refused. */
@@ -50,11 +56,30 @@ export class StorageSense {
     if (this.running.has(userId)) return null;
     const home = this.host.homeOf(userId);
     if (!home) return null;
-    this.running.add(userId);
+    // A run that hangs (stuck mount, wedged git) must not hold the lock forever: after the hard timeout the lock is released and the
+    // caller gets an error it can store. The abandoned work stops at its next deadline check and its late result is dropped.
+    const token = Symbol(userId);
+    this.running.set(userId, token);
+    const hardMs = options.hardTimeoutMs ?? (options.budgetMs ?? DEFAULT_BUDGET_MS) + 60_000;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const inner = this.runLocked(userId, home, config, options);
+      inner.catch(() => undefined); // an abandoned run that fails later must not become an unhandled rejection
+      return await Promise.race([
+        inner,
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new StorageSenseTimeout(hardMs)), hardMs); }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (this.running.get(userId) === token) this.running.delete(userId);
+    }
+  }
+
+  private async runLocked(userId: string, home: string, config: StorageSenseConfig, options: RunOptions): Promise<StorageSenseReport> {
     const started = Date.now();
     const now = options.now ?? started;
     const deadline = started + (options.budgetMs ?? DEFAULT_BUDGET_MS);
-    try {
+    {
       return await this.host.withActivity(userId, async () => {
         const entries: ReportEntry[] = [];
         let freed = 0;
@@ -79,9 +104,9 @@ export class StorageSense {
           else counts.kept++;
           if (e.attention) counts.attention++;
         }
-        return { at: new Date(started).toISOString(), dryRun: options.dryRun, trigger: options.trigger, durationMs: Date.now() - started, partial, freedBytes: freed, freePercentBefore: freeBefore, counts, entries: trimEntries(entries) };
+        return { at: new Date(started).toISOString(), dryRun: options.dryRun, trigger: options.trigger, durationMs: Date.now() - started, partial, freedBytes: freed, freePercentBefore: freeBefore, counts, scanned: entries.length, byCategory: summarizeByCategory(entries), entries: trimEntries(entries) };
       });
-    } finally { this.running.delete(userId); }
+    }
   }
 
   private async worktrees(userId: string, home: string, config: StorageSenseConfig, options: RunOptions, sessions: SessionRow[], workspaces: WorkspaceRow[], now: number, record: (d: Decision, o: "removed" | "failed" | null, extra?: string) => void, timeUp: () => boolean): Promise<void> {

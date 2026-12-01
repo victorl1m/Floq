@@ -1,0 +1,114 @@
+import { execFile } from "node:child_process";
+import { lstat, readdir } from "node:fs/promises";
+import { join } from "node:path";
+
+/** What takes space in a user's home, by category. Sizes come from du (fast, native, does not follow links) and are cached per user. */
+export type UsageKey = "worktrees" | "projects" | "scratchpads" | "temp" | "uploads" | "caches" | "checkpoints" | "artifacts" | "transcripts" | "browser";
+
+export interface UsageItem {
+  key: UsageKey;
+  label: string;
+  bytes: number;
+  /** Storage Sense never removes this (Artifacts, transcripts, checkpoints, project checkouts). */
+  protected: boolean;
+  /** The size is a lower bound: du hit its time limit. */
+  partial?: boolean;
+}
+
+export interface Usage { at: number; items: UsageItem[]; totalBytes: number; durationMs: number }
+
+interface Spec { key: UsageKey; label: string; paths: string[]; protected: boolean; /** Subtract these from the total (e.g. scratchpads live inside .floq/tmp). */ minus?: UsageKey }
+
+const SPECS: Spec[] = [
+  { key: "projects", label: "Projects and checkouts", paths: [".floq/projects", "workspace"], protected: true },
+  { key: "worktrees", label: "Agent worktrees", paths: [".floq/worktrees"], protected: false },
+  { key: "scratchpads", label: "Agent scratchpads", paths: [], protected: false },
+  { key: "temp", label: "Temp files", paths: [".floq/tmp"], protected: false, minus: "scratchpads" },
+  { key: "uploads", label: "Uploaded attachments", paths: [".floq/attachments"], protected: false },
+  { key: "caches", label: "Caches and package stores", paths: [".cache", ".npm", ".cargo/registry", ".floq/apt", ".local/share/pnpm"], protected: true },
+  { key: "checkpoints", label: "Checkpoints", paths: [".floq/checkpoints"], protected: true },
+  { key: "artifacts", label: "Artifacts", paths: ["Artifacts"], protected: true },
+  { key: "transcripts", label: "Transcripts and agent history", paths: [".claude", ".floq/codex", ".floq/opencode"], protected: true },
+  { key: "browser", label: "Browser profiles", paths: [".floq/browser"], protected: true },
+];
+
+/** Bytes used by one path (apparent size, one filesystem). Missing path = 0. A timeout returns what du printed so far, flagged partial. */
+export function duBytes(path: string, timeoutMs: number): Promise<{ bytes: number; partial: boolean }> {
+  return new Promise((resolve) => {
+    // -s summary, -B1 bytes, -x one filesystem; du does not follow symlinks by default.
+    execFile("du", ["-s", "-B1", "-x", "--", path], { timeout: timeoutMs, maxBuffer: 1 << 20, killSignal: "SIGKILL" }, (error, stdout) => {
+      const n = Number.parseInt(String(stdout).split(/\s/)[0] ?? "", 10);
+      if (Number.isFinite(n)) return resolve({ bytes: n, partial: Boolean(error && (error as { killed?: boolean }).killed) });
+      resolve({ bytes: 0, partial: Boolean(error && (error as { killed?: boolean }).killed) });
+    });
+  });
+}
+
+async function scratchpadDirs(home: string): Promise<string[]> {
+  const base = join(home, ".floq/tmp");
+  const out: string[] = [];
+  try {
+    for (const name of await readdir(base)) if (/^claude-\d+$/.test(name)) out.push(join(base, name));
+  } catch { /* none */ }
+  return out;
+}
+
+export interface MeasureOptions { budgetMs: number; concurrency?: number; measure?: typeof duBytes }
+
+/** Measures every category within a time budget. Never throws: a path that cannot be read counts as 0. */
+export async function measureUsage(home: string, options: MeasureOptions): Promise<Usage> {
+  const started = Date.now();
+  const measure = options.measure ?? duBytes;
+  const deadline = started + options.budgetMs;
+  const jobs: { key: UsageKey; path: string }[] = [];
+  for (const spec of SPECS) {
+    const paths = spec.key === "scratchpads" ? await scratchpadDirs(home) : spec.paths.map((p) => join(home, p));
+    for (const path of paths) jobs.push({ key: spec.key, path });
+  }
+  const sums = new Map<UsageKey, { bytes: number; partial: boolean }>();
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const job = jobs[next++];
+      const left = deadline - Date.now();
+      const slot = sums.get(job.key) ?? { bytes: 0, partial: false };
+      sums.set(job.key, slot);
+      if (left <= 500) { slot.partial = true; continue; }
+      try { if (!(await lstat(job.path)).isDirectory()) continue; } catch { continue; }
+      const r = await measure(job.path, Math.min(left, 30_000));
+      slot.bytes += r.bytes;
+      slot.partial ||= r.partial;
+    }
+  };
+  await Promise.all(Array.from({ length: options.concurrency ?? 3 }, worker));
+  const items: UsageItem[] = [];
+  for (const spec of SPECS) {
+    const got = sums.get(spec.key) ?? { bytes: 0, partial: false };
+    let bytes = got.bytes;
+    if (spec.minus) bytes = Math.max(0, bytes - (sums.get(spec.minus)?.bytes ?? 0));
+    if (bytes <= 0 && !got.partial) continue;
+    items.push({ key: spec.key, label: spec.label, bytes, protected: spec.protected, partial: got.partial || undefined });
+  }
+  items.sort((a, b) => b.bytes - a.bytes);
+  return { at: Date.now(), items, totalBytes: items.reduce((s, i) => s + i.bytes, 0), durationMs: Date.now() - started };
+}
+
+/** Per-user cache with stale-while-revalidate: callers get the last measurement at once; a refresh runs in the background, one at a time per user. */
+export class UsageCache {
+  private readonly values = new Map<string, Usage>();
+  private readonly inflight = new Map<string, Promise<Usage>>();
+  constructor(private readonly measure: (home: string) => Promise<Usage> = (home) => measureUsage(home, { budgetMs: 45_000 }), private readonly ttlMs = 30 * 60_000) {}
+  peek(userId: string): Usage | null { return this.values.get(userId) ?? null; }
+  seed(userId: string, usage: Usage): void { if (!this.values.has(userId)) this.values.set(userId, usage); }
+  isStale(userId: string, now = Date.now()): boolean { const v = this.values.get(userId); return !v || now - v.at > this.ttlMs; }
+  isMeasuring(userId: string): boolean { return this.inflight.has(userId); }
+  /** Starts a measurement unless one is running; resolves when it finishes. */
+  refresh(userId: string, home: string): Promise<Usage> {
+    const running = this.inflight.get(userId);
+    if (running) return running;
+    const p = this.measure(home).then((u) => { this.values.set(userId, u); return u; }).finally(() => { this.inflight.delete(userId); });
+    this.inflight.set(userId, p);
+    p.catch(() => undefined);
+    return p;
+  }
+}

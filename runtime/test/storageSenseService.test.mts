@@ -34,6 +34,7 @@ function fixture() {
     withProject: (_u, _p, fn) => fn(), withActivity: (_u, fn) => fn(),
     markWorkspaceUnavailable: async (_u, _p, id) => { unavailable.push(id); const w = workspaces.find((x) => x.id === id); if (w) w.available = false; },
     freePercent: async () => 50,
+    disk: async () => ({ totalBytes: 100, freeBytes: 50 }),
   };
   return { home, repo, workspaces, sessions, addWt, host, unavailable, svc: new StorageSense(host) };
 }
@@ -136,5 +137,22 @@ test("a second run for the same user is refused while one is in flight", async (
     const second = await run(f);
     assert.equal(second, null);
     assert.ok(await first);
+  } finally { rmSync(f.home, { recursive: true, force: true }); }
+});
+
+test("a run that hangs is cut off by the hard timeout, releases the lock and reports why; the report carries per-category sizes", async () => {
+  const f = fixture();
+  try {
+    mkdirSync(join(f.home, ".floq/attachments", A), { recursive: true });
+    writeFileSync(join(f.home, ".floq/attachments", A, "f.bin"), Buffer.alloc(4096));
+    const real = f.host.sessions;
+    f.host.sessions = () => new Promise(() => undefined); // wedged database / mount: never settles
+    await assert.rejects(f.svc.run("u", DEFAULT_CONFIG, { dryRun: false, trigger: "schedule", hardTimeoutMs: 50, now: FUTURE }), /stopped after/);
+    assert.equal(f.svc.isRunning("u"), false, "the lock is released");
+    f.host.sessions = real;
+    const r = (await run(f))!;
+    assert.equal(r.byCategory?.attachment?.count, 1);
+    assert.ok((r.byCategory?.attachment?.bytes ?? 0) >= 4096);
+    assert.ok((r.scanned ?? 0) >= 1);
   } finally { rmSync(f.home, { recursive: true, force: true }); }
 });

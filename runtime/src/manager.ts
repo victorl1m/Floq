@@ -1308,6 +1308,12 @@ export class SessionManager {
       withProject: (_userId, projectId, fn) => this.withProjectBranchLock(projectId, fn),
       withActivity: (userId, fn) => this.withShardActivity(userId, fn),
       markWorkspaceUnavailable: async (userId, projectId, workspaceId) => { await this.pool.query("UPDATE floq_project_workspaces SET available=FALSE WHERE id=$1 AND project_id=$2 AND user_id=$3", [workspaceId, projectId, userId]); },
+      disk: async (userId) => {
+        const handle = this.shards.awakeHandle(userId);
+        if (!handle) return null;
+        const st = await statfs(this.hostHome(handle));
+        return st.blocks > 0 ? { totalBytes: st.blocks * st.bsize, freeBytes: st.bavail * st.bsize } : null;
+      },
       freePercent: async (userId) => {
         const handle = this.shards.awakeHandle(userId);
         if (!handle) return null;

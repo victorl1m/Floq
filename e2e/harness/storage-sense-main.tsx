@@ -1,0 +1,62 @@
+// Renders the Storage Sense storage manager from fixture states (the shape GET /state returns), in a popover-like frame.
+import React from "react";
+import ReactDOM from "react-dom/client";
+import "@/index.css";
+import "./font-shim";
+import { StorageSenseView, type Report, type StorageSenseState } from "@/plugins/storage-sense/view";
+
+const GB = 1024 ** 3, MB = 1024 ** 2;
+const now = Date.now();
+const iso = (msAgo: number) => new Date(now - msAgo).toISOString();
+const report = (dryRun: boolean, agoMs: number): Report => ({
+  at: iso(agoMs), dryRun, trigger: dryRun ? "manual" : "schedule", durationMs: 4200, partial: false, freedBytes: dryRun ? 0 : 2.4 * GB, scanned: 31,
+  byCategory: { worktree: { count: 3, bytes: 6.1 * GB }, build: { count: 2, bytes: 3.3 * GB }, scratchpad: { count: 5, bytes: 820 * MB }, attachment: { count: 4, bytes: 140 * MB } },
+  counts: { removed: 14, kept: 17, failed: 0, attention: 1 },
+  entries: [
+    { category: "worktree", label: ".floq/worktrees/3f2a…", action: "would-remove", reason: "eligible", detail: "Merged into main, clean, idle 41 days", bytes: 2.4 * GB },
+    { category: "worktree", label: ".floq/worktrees/9b1c…", action: "kept", reason: "unsaved_work", detail: "Has uncommitted changes", attention: true },
+    { category: "build", label: ".floq/projects/p1/target", action: "would-remove", reason: "eligible", detail: "Cargo build output unused for 20 days", bytes: 3 * GB },
+  ],
+});
+const base: StorageSenseState = {
+  mode: "clean", awake: true, freePercent: 11.8, disk: { totalBytes: 250 * GB, freeBytes: 29.5 * GB }, lastRunAt: now - 5 * 3600_000, nextRunAt: now + 19 * 3600_000,
+  report: report(false, 5 * 3600_000), analysis: { at: iso(12 * 60_000), report: report(true, 12 * 60_000) },
+  usage: { at: now - 12 * 60_000, totalBytes: 150 * GB, items: [
+    { key: "projects", label: "Projects and checkouts", bytes: 61 * GB, protected: true },
+    { key: "worktrees", label: "Agent worktrees", bytes: 38 * GB, protected: false },
+    { key: "caches", label: "Caches and package stores", bytes: 21 * GB, protected: true },
+    { key: "transcripts", label: "Transcripts and agent history", bytes: 12.4 * GB, protected: true },
+    { key: "artifacts", label: "Artifacts", bytes: 9.2 * GB, protected: true },
+    { key: "scratchpads", label: "Agent scratchpads", bytes: 3.1 * GB, protected: false },
+    { key: "uploads", label: "Uploaded attachments", bytes: 640 * MB, protected: false },
+  ] },
+  history: [
+    { at: iso(5 * 3600_000), trigger: "schedule", dryRun: false, status: "ok", durationMs: 4200, scanned: 31, removed: 14, failed: 0, freedBytes: 2.4 * GB, freeBefore: 11.2, freeAfter: 11.8 },
+    { at: iso(29 * 3600_000), trigger: "schedule", dryRun: false, status: "ok", durationMs: 3900, scanned: 28, removed: 3, failed: 0, freedBytes: 410 * MB, freeBefore: 12, freeAfter: 12.1 },
+    { at: iso(53 * 3600_000), trigger: "low-space", dryRun: false, status: "partial", durationMs: 90000, scanned: 40, removed: 6, failed: 1, freedBytes: 1.1 * GB, freeBefore: 12.4, freeAfter: 12.9 },
+  ],
+  lastError: null, activity: null, lowSpace: true,
+};
+const cases: Record<string, StorageSenseState> = {
+  rich: base,
+  healthy: { ...base, freePercent: 62, disk: { totalBytes: 250 * GB, freeBytes: 155 * GB }, lowSpace: false },
+  nothing: { ...base, lowSpace: false, analysis: { at: iso(60_000), report: { ...report(true, 60_000), byCategory: {}, counts: { removed: 0, kept: 9, failed: 0, attention: 0 }, entries: [] } } },
+  error: { ...base, lowSpace: false, lastRunAt: null, report: null, nextRunAt: now + 40 * 60_000, lastError: { at: iso(14 * 60_000), trigger: "schedule", message: "Storage Sense stopped after 150 s without finishing (a git command or the filesystem is not responding)" }, history: [{ at: iso(14 * 60_000), trigger: "schedule", dryRun: false, status: "error", durationMs: 150000, scanned: 0, removed: 0, failed: 0, freedBytes: 0, freeBefore: 19.8, freeAfter: null, error: "Storage Sense stopped after 150 s without finishing (a git command or the filesystem is not responding)" }] },
+  running: { ...base, activity: { kind: "scan", trigger: "manual", startedAt: now - 8000 } },
+  asleep: { ...base, awake: false, freePercent: null, disk: null, lowSpace: false },
+  fresh: { ...base, lowSpace: false, freePercent: 19.8, disk: { totalBytes: 250 * GB, freeBytes: 49.5 * GB }, report: null, lastRunAt: null, analysis: null, usage: null, history: [], nextRunAt: now },
+};
+const params = new URLSearchParams(location.search);
+const key = params.get("case") ?? "rich";
+(window as unknown as { __cleaned: string[][] }).__cleaned = [];
+(window as unknown as { __scans: number }).__scans = 0;
+
+ReactDOM.createRoot(document.getElementById("root")!).render(
+  <div style={{ padding: 16 }}>
+    <div className="w-[440px] rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-md" data-testid="frame">
+      <StorageSenseView state={cases[key]} busy={null} expanded={params.get("expanded") === "1"} now={now}
+        onScan={() => { (window as unknown as { __scans: number }).__scans++; }}
+        onClean={(c) => { (window as unknown as { __cleaned: string[][] }).__cleaned.push(c); }} />
+    </div>
+  </div>,
+);
