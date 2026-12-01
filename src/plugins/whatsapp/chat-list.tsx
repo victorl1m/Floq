@@ -1,8 +1,9 @@
+import { ChatListSkeleton } from "./skeletons";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Button, Input, Tooltip, TooltipContent, TooltipTrigger, cn } from "@/plugins/kit";
 import { chatKind, chatTitle, matchesQuery, previewText, relativeTime, type Chat, type MessageType } from "@whatsapp-shared/chat";
 import { Avatar } from "./avatar";
-import { IconAlert, IconArchive, IconArrowLeft, IconBan, IconCheck, IconChecks, IconClock, IconFile, IconMuted, IconPinned, IconRefresh, IconSearch, Spinner } from "./icons";
+import { IconAlert, IconArchive, IconArrowLeft, IconBan, IconCheck, IconChecks, IconClock, IconFile, IconMuted, IconPinned, IconRefresh, IconSearch } from "./icons";
 import { IconAudio, IconCamera, IconContact, IconImage, IconMic, IconPin, IconPoll } from "./icons-composer";
 
 interface Props {
@@ -111,7 +112,7 @@ export function ChatList({ chats, error, selected, query, now, refreshing, archi
       {error && chats === null ? (
         <div className="wa-center"><IconAlert width={28} height={28} /><strong>Could not load chats</strong><p>{error}</p><Button type="button" variant="outline" size="sm" className="wa-btn" onClick={onRefresh}>Try again</Button></div>
       ) : chats === null ? (
-        <div className="wa-center"><Spinner />Loading chats…</div>
+        <ChatListSkeleton />
       ) : chats.length === 0 ? (
         <div className="wa-center"><strong>{showArchived ? "No archived chats" : "No messages yet"}</strong><p>{showArchived ? "Chats you archive are kept here." : "New WhatsApp messages show up here as they arrive."}</p></div>
       ) : shown.length === 0 ? (

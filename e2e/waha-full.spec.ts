@@ -327,7 +327,11 @@ test('states: nothing yet, loading, WAHA down, not configured', async ({ page })
   await open(page, 'state=empty');
   await expect(page.getByText('No messages yet')).toBeVisible();
   await open(page, 'state=loading');
-  await expect(page.getByText('Loading chats…')).toBeVisible();
+  // A skeleton shaped like the chat list, not a spinner.
+  const listSkel = page.getByRole('status', { name: 'Loading chats' });
+  await expect(listSkel).toBeVisible();
+  await expect(listSkel.locator('.wa-skel-row')).toHaveCount(8);
+  await expect(page.getByText('Loading chats…')).toHaveCount(0);
   await open(page, 'state=error');
   await expect(page.getByText('Could not load chats')).toBeVisible();
   await open(page, 'state=unconfigured');
@@ -344,3 +348,16 @@ test('installed context: the layout comes from the plugin stylesheet, not from h
   expect(pill!.height).toBeLessThanOrEqual(46);
   await shot(page, 'light-wide-no-host-css');
 });
+
+for (const theme of ['dark', 'light'] as const) {
+  test(`${theme}: an opening chat shows a message skeleton (incoming and outgoing bubbles), not a spinner`, async ({ page }) => {
+    await open(page, `state=loadingMessages&theme=${theme}`);
+    await row(page, 'Marina Costa').click();
+    const skel = page.getByRole('status', { name: 'Loading messages' });
+    await expect(skel).toBeVisible();
+    await expect(skel.locator('.wa-skel-bubble')).toHaveCount(8);
+    await expect(skel.locator('.wa-skel-out .wa-skel-bubble')).toHaveCount(4);
+    await expect(page.getByText('Loading messages…')).toHaveCount(0);
+    await page.screenshot({ path: `/home/agent/Artifacts/1151cd0e-3578-48c7-8816-0d0c82f16a7f/waha-skeleton-${theme}.png` });
+  });
+}

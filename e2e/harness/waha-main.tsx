@@ -1,7 +1,7 @@
 // Test harness: mounts the built-in WhatsApp UI (src/plugins/whatsapp) the way the app mounts it,
 // against a fake of the plugin's routes (see ./waha-fake.ts). Not part of the app bundle.
 //   ?theme=dark            dark theme
-//   ?state=empty|loading|error|unconfigured|qr|stopped|failed
+//   ?state=empty|loading|loadingMessages|error|unconfigured|qr|stopped|failed
 //   ?engine=WEBJS|NOWEB|GOWS
 //   ?frame=1               mount inside the app's .workspace-frame (the host styles every input and textarea in there)
 //   ?material=solid|acrylic|mica|vibrancy   data-material on <html>;  ?native=acrylic|mica|vibrancy   data-native-material (translucent window) over a fake desktop backdrop

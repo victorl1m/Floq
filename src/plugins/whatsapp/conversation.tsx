@@ -1,3 +1,4 @@
+import { ConversationSkeleton } from "./skeletons";
 import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Button, Tooltip, TooltipContent, TooltipTrigger, resolvePluginIcon } from "@/plugins/kit";
 import { chatPhoneDigits, chatTitle, subtitle, type Chat, type Message, type Quote } from "@whatsapp-shared/chat";
@@ -5,7 +6,7 @@ import { Avatar } from "./avatar";
 import { Composer, type Attachment, type ComposerHandle } from "./composer";
 import { useAckRefresh } from "./ack-refresh";
 import { useWa } from "./context";
-import { IconAlert, IconArrowLeft, IconChecks, IconLock, IconSearch, Spinner } from "./icons";
+import { IconAlert, IconArrowLeft, IconChecks, IconLock, IconSearch } from "./icons";
 import { IconPlus } from "./icons-composer";
 import { MessageLog } from "./message-log";
 import { countRender } from "./render-probe";
@@ -111,7 +112,7 @@ export function Conversation({ chat, messages, hasMore, error, now, draft, sendi
       {error && messages === null ? (
         <div className="wa-center wa-wall"><IconAlert width={28} height={28} /><strong>Could not load messages</strong><p>{error}</p><Button type="button" variant="outline" size="sm" className="wa-btn" onClick={h.onRetry}>Try again</Button></div>
       ) : messages === null ? (
-        <div className="wa-center wa-wall"><Spinner />Loading messages…</div>
+        <ConversationSkeleton />
       ) : messages.length === 0 ? (
         <div className="wa-center wa-wall"><span className="wa-note">{chat.isSelf ? "Messages you send here go to your own WhatsApp" : "No messages in this chat yet"}</span></div>
       ) : (

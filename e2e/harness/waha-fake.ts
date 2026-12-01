@@ -219,6 +219,7 @@ function createOne(opts: Opts, profile: Profile) {
         return { chats: chats(query.get("archived") === "1"), archivedCount: chats(true).length, me: me.name ? me : null };
       }
       case "/messages": {
+        if (state === "loadingMessages") await new Promise(() => undefined);
         const id = query.get("chatId") ?? "", q = (query.get("q") ?? "").toLowerCase(), before = query.get("before"), limit = Number(query.get("limit") ?? 50);
         let list = log(id).filter((m) => (!q || m.body.toLowerCase().includes(q)) && (!before || m.sentAt < before));
         const more = list.length > limit; list = list.slice(-limit);
