@@ -1,6 +1,7 @@
 // Small helpers shared by the labels, status, channels, calls and presence modules.
 import type { Core } from "./core.js";
 import { UPLOAD_MAX_BYTES } from "./inbox.js";
+import { prepareUpload, type PreparedFile } from "./upload-file.js";
 
 export const enc = encodeURIComponent;
 /** A unix timestamp (seconds, or ms) or an ISO string as an ISO string; null when it is not a date. */
@@ -25,6 +26,16 @@ export async function peopleOf(core: Core, userId: string, ids: string[]): Promi
     out.set(String(x.cid), { name: name.includes("@") ? "" : name, phone: String(x.phone ?? ""), avatar: x.has_picture === true && x.picture_at ? new Date(x.picture_at as string).getTime() : null });
   }
   return out;
+}
+
+/** A file of a request: an `uploadId` of a streamed upload (any size up to WhatsApp's limits), or the legacy base64 `data` (small files, agents). */
+export async function fileOf(core: Core, userId: string, b: Record<string, unknown>, fallbackName: string, kind: "image" | "video" | "audio" | "document"): Promise<PreparedFile> {
+  const mime = typeof b.mime === "string" ? b.mime : undefined;
+  const filename = typeof b.filename === "string" ? b.filename.replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 150) || undefined : undefined;
+  const p = await prepareUpload(core, userId, b.uploadId, kind, { ...(mime ? { mime: mime.split(";")[0].trim().toLowerCase() === "application/octet-stream" ? undefined : mime } : {}), ...(filename ? { filename } : {}) });
+  if (p) return p;
+  const f = uploadOf(core, b, fallbackName);
+  return { mime: f.mime, filename: f.filename, size: f.bytes.length, bytes: Buffer.from(f.bytes), fileField: async (x) => ({ mimetype: x?.mimetype ?? f.mime, filename: f.filename, data: f.data }), done: async () => undefined };
 }
 
 export interface Upload { bytes: Uint8Array; mime: string; filename: string; data: string }

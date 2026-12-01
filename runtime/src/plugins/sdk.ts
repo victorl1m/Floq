@@ -101,7 +101,28 @@ export interface PluginRoutes {
   delete(pattern: string, handler: PluginRouteHandler): void;
 }
 
-export interface PluginFetchInit { method?: string; headers?: Record<string, string>; body?: string | Uint8Array }
+export interface PluginUploadFile {
+  id: string;
+  size: number;
+  filename: string;
+  mime: string;
+  /** Temp file on disk (0600). Read it as a stream (e.g. for ffmpeg); never load a big one whole. */
+  path: string;
+}
+export interface PluginUploads {
+  /** The user's finished upload, or null when it is unknown, expired or already used. */
+  get(userId: string, uploadId: string): PluginUploadFile | null;
+  /** Deletes the temp file. Call it when the send finished or failed. */
+  remove(userId: string, uploadId: string): Promise<void>;
+  /**
+   * A short-lived (10 min), single-use, signed URL the service you call can GET the file from without any header, on the address that service reaches
+   * (the internal one for a built-in service, the public one otherwise). Null when Floq has no address that service can reach.
+   */
+  url(userId: string, uploadId: string): Promise<string | null>;
+}
+export interface PluginFetchInit { method?: string; headers?: Record<string, string>; body?: string | Uint8Array;
+  /** `fetchUserUrl` only: wait this long (default 15 s, at most 2 h) — a service that pulls a big file from Floq before it answers needs minutes. */
+  timeoutMs?: number }
 export interface PluginFetchResponse {
   status: number;
   ok: boolean;
@@ -276,6 +297,8 @@ export interface PluginContext {
   fetch(url: string, init?: PluginFetchInit): Promise<PluginFetchResponse>;
   /** Like `fetch`, but reaches only the origin of a saved `url` setting (self-hosted services). Needs a `url` setting in the manifest. */
   fetchUserUrl(userId: string, url: string, init?: PluginFetchInit): Promise<PluginFetchResponse>;
+  /** Files the user uploaded as a raw streamed body to `POST /v1/plugins/<id>/upload` (never JSON or base64, up to 2 GiB), kept as temp files until used or expired (30 min). */
+  uploads: PluginUploads;
   db: PluginDb;
   /**
    * A notification for that user from this plugin: Notification Center (category "message") and the island, with the plugin's own actions.

@@ -7,10 +7,11 @@ import { digitsOf, isGroup, normId, pnOf, stanzaOf } from "./ids.js";
 import { linkFromSend, sentIdOf, type MediaMeta, type MessageExtra, type MessageType, type ReplyRef } from "./parse.js";
 import { WahaError } from "./client.js";
 import { notifierOf } from "./notify.js";
+import { SEND_TIMEOUT_MS, prepareUpload } from "./upload-file.js";
 
 /** WAHA statuses after which the other address of a merged chat is tried: the id was not accepted, nothing was sent. */
 const RETRY_OTHER_ID = new Set([400, 404, 422, 500]);
-/** Upload cap of one file (decoded bytes). The host accepts 8 MiB JSON bodies; base64 adds a third. */
+/** Cap of a file sent as base64 inside a JSON body (agents, old clients). Bigger files go through the streamed upload (upload-file.ts). */
 export const UPLOAD_MAX_BYTES = 5 * 1024 * 1024;
 const MEDIA_KINDS = ["image", "video", "audio", "voice", "document", "sticker"] as const;
 type MediaKind = (typeof MEDIA_KINDS)[number];
@@ -94,22 +95,34 @@ export function createInbox(core: Core, identity: Identity, store: Store): Inbox
     async sendMedia(userId, chatId, b) {
       const kind = MEDIA_KINDS.find((k) => k === b.kind);
       if (!kind) throw ctx.httpError(400, "invalid_kind", "kind must be one of " + MEDIA_KINDS.join(", "));
-      const data = typeof b.data === "string" ? b.data.replace(/^data:[^,]*,/, "") : "";
-      if (!data || !/^[A-Za-z0-9+/=\s]+$/.test(data.slice(0, 2000))) throw ctx.httpError(400, "invalid_file", "data must be the file as base64");
-      const bytes = Buffer.from(data, "base64");
-      if (!bytes.length) throw ctx.httpError(400, "invalid_file", "The file is empty.");
-      if (bytes.length > UPLOAD_MAX_BYTES) throw ctx.httpError(413, "file_too_large", `Files up to ${Math.floor(UPLOAD_MAX_BYTES / 1024 / 1024)} MB can be sent from Floq.`);
-      const mime = typeof b.mime === "string" && /^[\w.+-]+\/[\w.+-]+(;[\w\s=.+-]+)*$/.test(b.mime) ? b.mime.slice(0, 100) : "application/octet-stream";
-      const filename = (typeof b.filename === "string" ? b.filename : "").replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 150) || (kind === "voice" ? "voice.ogg" : "file");
-      const caption = kind === "voice" || kind === "sticker" ? "" : core.optText(b.caption, 4096);
-      const duration = Number.isFinite(Number(b.duration)) ? Math.max(0, Math.round(Number(b.duration))) : undefined;
-      const baseMime = mime.split(";")[0].trim().toLowerCase();
-      // WhatsApp wants OGG/Opus voice notes and H.264 MP4 video: anything else is converted by WAHA.
-      const convert = kind === "voice" ? !(baseMime === "audio/ogg" && /opus/i.test(mime)) : kind === "video" ? baseMime !== "video/mp4" : false;
-      const file = { mimetype: kind === "voice" && !convert ? "audio/ogg; codecs=opus" : baseMime, filename, data: bytes.toString("base64") };
-      const type: MessageType = kind === "voice" ? "ptt" : kind;
-      return inbox.deliver(userId, chatId, { type, body: caption, bytes, media: { mime: baseMime, filename, size: bytes.length, ...(duration ? { duration } : {}) } }, b.replyTo,
-        (target, reply_to) => core.waha(userId, "POST", SEND_PATH[kind], { body: { chatId: target, file, ...(caption ? { caption } : {}), ...(kind === "voice" || kind === "video" ? { convert } : {}), ...(reply_to ? { reply_to } : {}) } }));
+      const rawMime = typeof b.mime === "string" && /^[\w.+-]+\/[\w.+-]+(;[\w\s=.+-]+)*$/.test(b.mime) ? b.mime.slice(0, 100) : "";
+      const rawName = (typeof b.filename === "string" ? b.filename : "").replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 150);
+      // A streamed upload (any size up to WhatsApp's limits) or, for agents and old clients, a base64 body of up to UPLOAD_MAX_BYTES.
+      const up = await prepareUpload(core, userId, b.uploadId, kind, { ...(rawMime ? { mime: rawMime } : {}), ...(rawName ? { filename: rawName } : {}) });
+      try {
+        let bytes: Buffer | undefined, size: number, mime: string, filename: string, field: (x: { mimetype: string }) => Promise<Record<string, unknown>>;
+        if (up) { bytes = up.bytes; size = up.size; mime = up.mime; filename = up.filename; field = (x) => up.fileField(x); }
+        else {
+          const data = typeof b.data === "string" ? b.data.replace(/^data:[^,]*,/, "") : "";
+          if (!data || !/^[A-Za-z0-9+/=\s]+$/.test(data.slice(0, 2000))) throw ctx.httpError(400, "invalid_file", "uploadId (or data as base64) is required");
+          bytes = Buffer.from(data, "base64");
+          if (!bytes.length) throw ctx.httpError(400, "invalid_file", "The file is empty.");
+          if (bytes.length > UPLOAD_MAX_BYTES) throw ctx.httpError(413, "file_too_large", `Files up to ${Math.floor(UPLOAD_MAX_BYTES / 1024 / 1024)} MB can be sent this way; upload bigger files first.`);
+          size = bytes.length; mime = rawMime || "application/octet-stream"; filename = rawName || (kind === "voice" ? "voice.ogg" : "file");
+          const all = bytes.toString("base64");
+          field = async (x) => ({ mimetype: x.mimetype, filename, data: all });
+        }
+        filename = filename || (kind === "voice" ? "voice.ogg" : "file");
+        const caption = kind === "voice" || kind === "sticker" ? "" : core.optText(b.caption, 4096);
+        const duration = Number.isFinite(Number(b.duration)) ? Math.max(0, Math.round(Number(b.duration))) : undefined;
+        const baseMime = mime.split(";")[0].trim().toLowerCase();
+        // WhatsApp wants OGG/Opus voice notes and H.264 MP4 video: anything else is converted by WAHA (ffmpeg on its side, from the file it fetched).
+        const convert = kind === "voice" ? !(baseMime === "audio/ogg" && /opus/i.test(mime)) : kind === "video" ? baseMime !== "video/mp4" : false;
+        const mimetype = kind === "voice" && !convert ? "audio/ogg; codecs=opus" : baseMime;
+        const type: MessageType = kind === "voice" ? "ptt" : kind;
+        return await inbox.deliver(userId, chatId, { type, body: caption, ...(bytes ? { bytes } : {}), media: { mime: baseMime, filename, size, ...(duration ? { duration } : {}) } }, b.replyTo,
+          async (target, reply_to) => core.waha(userId, "POST", SEND_PATH[kind], { timeoutMs: SEND_TIMEOUT_MS, body: { chatId: target, file: await field({ mimetype }), ...(caption ? { caption } : {}), ...(kind === "voice" || kind === "video" ? { convert } : {}), ...(reply_to ? { reply_to } : {}) } }));
+      } finally { await up?.done(); }
     },
 
     async react(userId, messageId, emoji) {

@@ -37,6 +37,7 @@ import type { GitReview } from "./gitReview.js";
 import type { Artifacts } from "./artifacts.js";
 import { contentDisposition, type WorkspaceFiles } from "./workspaceFiles.js";
 import { DownloadLinks } from "./downloadLinks.js";
+import { PLUGIN_UPLOAD_TTL_MS } from "./pluginUploads.js";
 import { DavMounts, mountLocations } from "./davMounts.js";
 import { WebDav } from "./webdav.js";
 import type { ShardService } from "./shards.js";
@@ -204,6 +205,7 @@ export function createRuntimeServer({ config, setupToken: setupTokenDep, manager
 
   /** Short-lived single-use links for native browser/WebView downloads, which cannot send an Authorization header. */
   const downloadLinks = new DownloadLinks(config.authSecret || randomBytes(32).toString("hex"));
+  if (plugins) { plugins.setDownloadLinks(downloadLinks); void plugins.uploads.start(); }
 
   const info = (): ServerInfo => ({
     name: "floq-runtime",
@@ -921,6 +923,20 @@ export function createRuntimeServer({ config, setupToken: setupTokenDep, manager
       return;
     }
 
+    // A plugin's uploaded file, fetched by the service it was uploaded for (WAHA): the signed single-use link is the credential.
+    const uploadFile = plugins && method === "GET" ? /^\/v1\/plugins\/([a-z][a-z0-9-]*)\/uploads\/([a-f0-9]{32})\/file$/.exec(url.pathname) : null;
+    if (plugins && uploadFile) {
+      const claims = downloadLinks.redeem(url.searchParams.get("t"), "upl");
+      const up = claims && claims.s === uploadFile[1] && claims.p === uploadFile[2] ? plugins.uploads.get(claims.u, claims.s, claims.p) : null;
+      if (!up) throw new HttpError(401, "invalid_download_link", "This link has expired.");
+      const stream = plugins.uploads.stream(claims!.u, claims!.s, claims!.p)!;
+      res.writeHead(200, { "Content-Type": up.mime, "Content-Length": up.size, "Content-Disposition": contentDisposition(up.filename), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
+      res.once("close", () => stream.destroy());
+      stream.on("error", () => res.destroy());
+      stream.pipe(res);
+      return;
+    }
+
     const hookMatch = plugins && method === "POST" ? /^\/v1\/plugins\/([a-z][a-z0-9-]*)\/hooks\/([a-z][a-z0-9-]*)\/([A-Za-z0-9_-]{16,128})$/.exec(url.pathname) : null;
     if (plugins && hookMatch) {
       // Unauthenticated by design: the install token in the path is the credential (see PluginHost.handleWebhook).
@@ -944,6 +960,27 @@ export function createRuntimeServer({ config, setupToken: setupTokenDep, manager
     const orgHeader = req.headers["x-floq-organization"];
     let activeOrgPromise: Promise<string> | undefined;
     const activeOrg = () => (activeOrgPromise ??= organizations.resolveActive(userId, Array.isArray(orgHeader) ? orgHeader[0] : orgHeader));
+
+    // Streamed binary upload for plugins: the raw body goes to a temp file (never buffered whole, never JSON/base64) and comes back as an upload id.
+    const pluginUpload = plugins && (method === "POST" || method === "DELETE") ? /^\/v1\/plugins\/([a-z][a-z0-9-]*)\/upload(?:\/([a-f0-9]{32}))?$/.exec(url.pathname) : null;
+    if (plugins && pluginUpload) {
+      await plugins.authorizeUpload(userId, pluginUpload[1]);
+      if (method === "DELETE") {
+        if (!pluginUpload[2]) throw notFound();
+        await plugins.uploads.remove(userId, pluginUpload[1], pluginUpload[2]);
+        return send(res, 200, { ok: true });
+      }
+      if (pluginUpload[2]) throw notFound();
+      const header = (name: string) => { const v = req.headers[name]; return Array.isArray(v) ? v[0] : v; };
+      try {
+        const meta = await plugins.uploads.receive({ userId, pluginId: pluginUpload[1], req, filename: header("x-floq-filename"), mime: header("content-type") });
+        return send(res, 200, { uploadId: meta.id, size: meta.size, filename: meta.filename, mime: meta.mime, expiresAt: Date.now() + PLUGIN_UPLOAD_TTL_MS });
+      } catch (error) {
+        // Whatever the client is still sending is not wanted: answer, then close the connection.
+        res.setHeader("Connection", "close");
+        throw error;
+      }
+    }
 
     const pluginLink = plugins && method === "POST" ? /^\/v1\/plugins\/([a-z][a-z0-9-]*)\/download-link$/.exec(url.pathname) : null;
     if (plugins && pluginLink) {

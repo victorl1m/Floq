@@ -5,7 +5,8 @@ import type { Deps } from "./extras.js";
 import { digitsOf, displayDigits, normId } from "./ids.js";
 import { parseMessage, participantOf, rec } from "./parse.js";
 import { MEDIA_MAX_BYTES } from "./messages.js";
-import { peopleOf, uploadOf } from "./more-util.js";
+import { fileOf, peopleOf } from "./more-util.js";
+import { SEND_TIMEOUT_MS, type PreparedFile } from "./upload-file.js";
 
 export const STATUS_TTL_MS = 24 * 3600_000;
 const FONTS = 9;
@@ -110,32 +111,34 @@ export function registerStatus({ core, identity, store }: Deps): void {
     await keepOwn(userId, res, { type: "text", body: text, bg });
     return done(userId);
   });
-  R.post("/status/image", async ({ userId, body }) => {
+  /** A status file: checked against WhatsApp's limit, sent by url (or base64 when WAHA cannot reach Floq), the temp file removed whatever happens. */
+  async function postFile(userId: string, body: unknown, path: string, kind: "image" | "video" | "audio", fallback: string, check: (mime: string) => string | null, build: (f: PreparedFile, field: Record<string, unknown>) => Record<string, unknown>, own: (f: PreparedFile, res: unknown) => Promise<void>) {
     await core.owner(userId);
-    const b = core.obj(body), f = uploadOf(core, b, "status.jpg"), caption = core.optText(b.caption, 700);
-    if (!f.mime.startsWith("image/")) throw ctx.httpError(400, "invalid_file", "That file is not an image.");
-    const res = await core.guard(() => core.waha(userId, "POST", "/api/{session}/status/image", { body: { file: { mimetype: f.mime, filename: f.filename, data: f.data }, ...(caption ? { caption } : {}) } }), "status");
-    await keepOwn(userId, res, { type: "image", body: caption, media: { mime: f.mime, filename: f.filename, size: f.bytes.length }, bytes: f.bytes });
+    const b = core.obj(body), f = await fileOf(core, userId, b, fallback, kind);
+    try {
+      const bad = check(f.mime);
+      if (bad) throw ctx.httpError(400, "invalid_file", bad);
+      const mime = f.mime.split(";")[0].trim().toLowerCase();
+      const field = await f.fileField(kind === "image" ? { mimetype: f.mime } : { mimetype: mime });
+      const res = await core.guard(() => core.waha(userId, "POST", path, { body: build(f, field), timeoutMs: SEND_TIMEOUT_MS }), "status");
+      await own(f, res);
+    } finally { await f.done(); }
     return done(userId);
-  });
-  R.post("/status/video", async ({ userId, body }) => {
-    await core.owner(userId);
-    const b = core.obj(body), f = uploadOf(core, b, "status.mp4"), caption = core.optText(b.caption, 700);
-    if (!f.mime.startsWith("video/")) throw ctx.httpError(400, "invalid_file", "That file is not a video.");
-    const mime = f.mime.split(";")[0].trim().toLowerCase();
-    const res = await core.guard(() => core.waha(userId, "POST", "/api/{session}/status/video", { body: { file: { mimetype: mime, filename: f.filename, data: f.data }, convert: mime !== "video/mp4", ...(caption ? { caption } : {}) } }), "status");
-    await keepOwn(userId, res, { type: "video", body: caption, media: { mime, filename: f.filename, size: f.bytes.length }, bytes: f.bytes });
-    return done(userId);
-  });
-  R.post("/status/voice", async ({ userId, body }) => {
-    await core.owner(userId);
-    const b = core.obj(body), f = uploadOf(core, b, "voice.ogg");
-    if (!f.mime.startsWith("audio/")) throw ctx.httpError(400, "invalid_file", "That file is not audio.");
-    const convert = !(f.mime.split(";")[0].trim().toLowerCase() === "audio/ogg" && /opus/i.test(f.mime));
+  }
+  const captionOf = (body: unknown) => core.optText(core.obj(body).caption, 700);
+  R.post("/status/image", ({ userId, body }) => postFile(userId, body, "/api/{session}/status/image", "image", "status.jpg", (m) => (m.startsWith("image/") ? null : "That file is not an image."),
+    (_f, file) => ({ file, ...(captionOf(body) ? { caption: captionOf(body) } : {}) }),
+    (f, res) => keepOwn(userId, res, { type: "image", body: captionOf(body), media: { mime: f.mime, filename: f.filename, size: f.size }, bytes: f.bytes })));
+  R.post("/status/video", ({ userId, body }) => postFile(userId, body, "/api/{session}/status/video", "video", "status.mp4", (m) => (m.startsWith("video/") ? null : "That file is not a video."),
+    (f, file) => ({ file, convert: f.mime.split(";")[0].trim().toLowerCase() !== "video/mp4", ...(captionOf(body) ? { caption: captionOf(body) } : {}) }),
+    (f, res) => keepOwn(userId, res, { type: "video", body: captionOf(body), media: { mime: f.mime.split(";")[0].trim().toLowerCase(), filename: f.filename, size: f.size }, bytes: f.bytes })));
+  R.post("/status/voice", ({ userId, body }) => {
+    const b = core.obj(body);
     const bg = typeof b.backgroundColor === "string" && /^#[0-9a-f]{6}$/i.test(b.backgroundColor) ? b.backgroundColor.toLowerCase() : undefined;
-    const res = await core.guard(() => core.waha(userId, "POST", "/api/{session}/status/voice", { body: { file: { mimetype: convert ? f.mime.split(";")[0].trim().toLowerCase() : "audio/ogg; codecs=opus", filename: f.filename, data: f.data }, convert, ...(bg ? { backgroundColor: bg } : {}) } }), "status");
-    await keepOwn(userId, res, { type: "voice", body: "", bg, media: { mime: f.mime.split(";")[0].trim().toLowerCase(), filename: f.filename, size: f.bytes.length }, bytes: f.bytes });
-    return done(userId);
+    const convertOf = (mime: string) => !(mime.split(";")[0].trim().toLowerCase() === "audio/ogg" && /opus/i.test(mime));
+    return postFile(userId, body, "/api/{session}/status/voice", "audio", "voice.ogg", (m) => (m.startsWith("audio/") ? null : "That file is not audio."),
+      (f, file) => ({ file: convertOf(f.mime) ? file : { ...file, mimetype: "audio/ogg; codecs=opus" }, convert: convertOf(f.mime), ...(bg ? { backgroundColor: bg } : {}) }),
+      (f, res) => keepOwn(userId, res, { type: "voice", body: "", bg, media: { mime: f.mime.split(";")[0].trim().toLowerCase(), filename: f.filename, size: f.size }, bytes: f.bytes }));
   });
 
   R.post("/status/delete", async ({ userId, body }) => {

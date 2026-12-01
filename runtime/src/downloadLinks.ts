@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 export const DOWNLOAD_LINK_TTL_MS = 60_000;
 
-export type DownloadAudience = "ws" | "art" | "plug";
+export type DownloadAudience = "ws" | "art" | "plug" | "upl";
 
 export interface DownloadClaims {
   /** Floq user id. */
@@ -42,10 +42,10 @@ export class DownloadLinks {
     return createHmac("sha256", this.key).update(payload).digest();
   }
 
-  issue(input: { userId: string; authSessionId: string; sessionId: string; path: string; audience: DownloadAudience }): { token: string; expiresAt: number } {
+  issue(input: { userId: string; authSessionId: string; sessionId: string; path: string; audience: DownloadAudience; ttlMs?: number }): { token: string; expiresAt: number } {
     if (!input.authSessionId) throw new Error("A download link needs an auth session");
     const iat = this.now();
-    const claims: DownloadClaims = { u: input.userId, sid: input.authSessionId, s: input.sessionId, p: input.path, k: input.audience, iat, exp: iat + DOWNLOAD_LINK_TTL_MS, j: randomBytes(12).toString("hex") };
+    const claims: DownloadClaims = { u: input.userId, sid: input.authSessionId, s: input.sessionId, p: input.path, k: input.audience, iat, exp: iat + (input.ttlMs ?? DOWNLOAD_LINK_TTL_MS), j: randomBytes(12).toString("hex") };
     const payload = b64(Buffer.from(JSON.stringify(claims)));
     return { token: `${payload}.${b64(this.sign(payload))}`, expiresAt: claims.exp };
   }

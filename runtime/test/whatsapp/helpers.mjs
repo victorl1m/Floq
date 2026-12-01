@@ -1,5 +1,6 @@
 // Shared test harness: the bundled runtime on an in-memory Postgres (PGlite) with a fake PluginContext and a fake WAHA.
 import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -32,6 +33,7 @@ export async function harness(plugin, migrations, opts = {}) {
   const routes = {}, internal = {}, events = [], toasts = [], requests = [], approvals = [], kv = new Map(Object.entries(opts.kv ?? {}));
   if (opts.phone) kv.set("phone", opts.phone);
   let webhook, hmac = opts.hmac;
+  const uploadFiles = new Map(), removed = [];
   const ticks = [];
   const secretWrites = [];
   // opts.notify: a Floq with ctx.notify (island notifications with actions). Left out: an older Floq (toasts).
@@ -59,6 +61,12 @@ export async function harness(plugin, migrations, opts = {}) {
       if (answer === undefined && method === "POST" && /^\/api\/(send[A-Z]\w*|forwardMessage)$/.test(req.path)) return respond({ json: { id: `true_${body?.chatId}_OUT${requests.length}` } });
       return respond(answer);
     },
+    // Streamed uploads (ctx.uploads): temp files made with h.upload(); opts.uploadUrl: null = no address WAHA can reach (base64 fallback), else the url prefix.
+    uploads: {
+      get: (_u, id) => uploadFiles.get(id) ?? null,
+      remove: async (_u, id) => { const f = uploadFiles.get(id); uploadFiles.delete(id); removed.push(id); if (f) await rm(f.path, { force: true }); },
+      url: async (_u, id) => (opts.uploadUrl === null || !uploadFiles.has(id) ? null : (opts.uploadUrl ?? "https://floq.example/uploads/") + id + "?t=sig"),
+    },
     fetch: async (url) => respond(opts.web ? await opts.web(url) : undefined),
     db: { query: async (sql, params) => { const r = await db.query(sql.replaceAll("{{p}}", ""), params); return { rows: r.rows, rowCount: r.rows.length || r.affectedRows || 0 }; } },
     events: { publish: (_u, name, data) => events.push({ name, ...(data ?? {}) }) },
@@ -74,6 +82,14 @@ export async function harness(plugin, migrations, opts = {}) {
   plugin.start(ctx);
   let seq = 0;
   const h = {
+    uploadFiles, removed,
+    /** A temp upload of that many bytes (sparse file: a 200 MB upload costs no memory); `content` fills the start. */
+    upload: async (size, { mime = "application/octet-stream", filename = "file.bin", content = "" } = {}) => {
+      const id = "up" + (uploadFiles.size + removed.length + 1) + "0".repeat(20), path = join(await mkdtemp(join(tmpdir(), "floq-up-test-")), id);
+      await writeFile(path, content); await truncate(path, size);
+      uploadFiles.set(id, { id, size, filename, mime, path });
+      return id;
+    },
     plugin, db, ctx, secretWrites, notes, cleared, get hmac() { return hmac; }, set hmac(v) { hmac = v; }, routes, internal, events, toasts, requests, approvals, kv,
     get: (path, query = {}, userId = "u1") => routes["GET " + path]({ userId, query, params: {}, body: undefined }),
     post: (path, body = {}, userId = "u1") => routes["POST " + path]({ userId, query: {}, params: {}, body }),

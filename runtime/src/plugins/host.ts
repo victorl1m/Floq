@@ -12,6 +12,8 @@ import { PluginEvents } from "./events.js";
 import { TaskSourceRegistry } from "./taskSources.js";
 import { buildContext, expandSql, matchRoute, type BuiltContext, type ContextDeps } from "./context.js";
 import { ManifestError, parseManifest } from "./manifest.js";
+import { PluginUploads } from "../pluginUploads.js";
+import type { DownloadLinks } from "../downloadLinks.js";
 import type { PluginDefinition, PluginDownload, PluginManifest, PluginMcpServerDecl, PluginSettingDecl } from "./sdk.js";
 
 export type PluginStatus = "available" | "enabled" | "disabled" | "failed" | "invalid";
@@ -238,7 +240,28 @@ export class PluginHost {
     this.lazyRuns.set(userId, run);
     return run;
   }
+  /** Temp files of streamed uploads (see PluginUploads); shared by the upload route and plugin code. */
+  readonly uploads = new PluginUploads();
+  private uploadLinks?: DownloadLinks;
+  /** Called by the server: the signer behind the single-use upload links. */
+  setDownloadLinks(links: DownloadLinks): void { this.uploadLinks = links; }
   private approvals?: ContextDeps["approvals"] extends (() => infer R) | undefined ? R : never;
+
+  /** A signed single-use URL for one upload, on the address this plugin's service reaches (internal for a built-in service, else the public one). */
+  private async uploadUrl(e: Entry, userId: string, uploadId: string): Promise<string | null> {
+    const base = (await this.activeIntegration(e))?.builtin.webhookBase ?? this.opts.publicUrl ?? null;
+    if (!base || !this.uploadLinks || !this.uploads.get(userId, e.id, uploadId)) return null;
+    const { token } = this.uploadLinks.issue({ userId, authSessionId: "plugin-upload", sessionId: e.id, path: uploadId, audience: "upl", ttlMs: 10 * 60_000 });
+    return `${base}/v1/plugins/${e.id}/uploads/${uploadId}/file?t=${token}`;
+  }
+
+  /** The upload route's check: the plugin is on, has routes, and the user may use it (an install-scoped plugin: only its owner). */
+  async authorizeUpload(userId: string, pluginId: string): Promise<void> {
+    const e = this.entries.get(pluginId);
+    if (!e?.manifest || e.status !== "enabled" || !e.built || !e.manifest.contributes.routes) throw new HttpError(404, "plugin_disabled", "Plugin is not available");
+    await this.requireActiveFor(e, userId);
+    if (e.manifest.scope === "install" && (await this.ownerOf(e.id)) !== userId) throw new HttpError(403, "forbidden", "Only the administrator who set this plugin up can upload files to it.");
+  }
 
   /** Called by the server once it has built Approvals. */
   setApprovals(approvals: NonNullable<typeof this.approvals>): void { this.approvals = approvals; }
@@ -602,7 +625,7 @@ export class PluginHost {
   }
 
   private contextDeps(e: Entry): ContextDeps {
-    return { pool: this.pool, secrets: this.secrets, schema: this.storage === "schema" ? pluginSchema(e.id) : null, tablePrefix: pluginTablePrefix(e.id), fetchImpl: this.opts.fetchImpl, sink: this.opts.sink, taskSources: this.taskSources, events: this.events, approvals: () => this.approvals, attention: () => this.attention, notifications: () => this.notifications, webhookUrl: (name) => this.webhookUrl(e, name), integration: async () => { const i = await this.activeIntegration(e); return i ? { settings: { [i.urlSetting]: i.builtin.url }, secrets: { [i.secretName]: i.builtin.secret }, onFetch: i.onFetch } : null; }, storageSense: () => this.storageSense, enabledUserIds: async () => ((await this.pool.query("SELECT user_id FROM floq_plugin_user_settings WHERE plugin_id = $1 AND enabled", [e.id])).rows as { user_id: string }[]).map((r) => r.user_id) };
+    return { pool: this.pool, secrets: this.secrets, schema: this.storage === "schema" ? pluginSchema(e.id) : null, tablePrefix: pluginTablePrefix(e.id), fetchImpl: this.opts.fetchImpl, sink: this.opts.sink, taskSources: this.taskSources, events: this.events, approvals: () => this.approvals, attention: () => this.attention, notifications: () => this.notifications, webhookUrl: (name) => this.webhookUrl(e, name), uploads: { get: (u, id) => { const f = this.uploads.get(u, e.id, id); return f ? { id: f.id, size: f.size, filename: f.filename, mime: f.mime, path: f.path } : null; }, remove: async (u, id) => { await this.uploads.remove(u, e.id, id); }, url: (u, id) => this.uploadUrl(e, u, id) }, integration: async () => { const i = await this.activeIntegration(e); return i ? { settings: { [i.urlSetting]: i.builtin.url }, secrets: { [i.secretName]: i.builtin.secret }, onFetch: i.onFetch } : null; }, storageSense: () => this.storageSense, enabledUserIds: async () => ((await this.pool.query("SELECT user_id FROM floq_plugin_user_settings WHERE plugin_id = $1 AND enabled", [e.id])).rows as { user_id: string }[]).map((r) => r.user_id) };
   }
 
   /** Pending migrations and their ledger rows commit or roll back together. */

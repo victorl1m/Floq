@@ -19,7 +19,7 @@ export function splitScope(v: string): { owner: string; session: string | null }
   return i < 0 ? { owner: v, session: null } : { owner: v.slice(0, i), session: v.slice(i + 1) };
 }
 const isScope = (v: unknown): v is string => typeof v === "string" && v.includes(SEP);
-export interface WahaCall { query?: Record<string, string | number | boolean | undefined>; body?: unknown; headers?: Record<string, string> }
+export interface WahaCall { query?: Record<string, string | number | boolean | undefined>; body?: unknown; headers?: Record<string, string>; timeoutMs?: number }
 export type Engine = "WEBJS" | "NOWEB" | "GOWS" | "";
 export interface WebhookEvent { event: string; session: string; payload: Record<string, unknown>; me: Record<string, unknown>; engine: string }
 export type WebhookListener = (userId: string, e: WebhookEvent) => void | Promise<void>;
@@ -125,6 +125,7 @@ export function createCore(host: PluginContext): Core {
     internalRoutes: { call: (p, h) => host.internalRoutes.call(p, scopedRoute(h)) },
     fetch: (url, init) => host.fetch(url, init),
     fetchUserUrl: (u, url, init) => host.fetchUserUrl(real(u), url, init),
+    uploads: { get: (u, id) => host.uploads.get(real(u), id), remove: (u, id) => host.uploads.remove(real(u), id), url: (u, id) => host.uploads.url(real(u), id) },
     settings: { get: (u) => host.settings.get(real(u)) },
     kv: { get: (u, k) => host.kv.get(real(u), key(u, k)), set: (u, k, v) => host.kv.set(real(u), key(u, k), v) },
     db: {
@@ -211,7 +212,7 @@ export function createCore(host: PluginContext): Core {
       const url = c.base + path.replaceAll("{session}", encodeURIComponent(c.session)) + (qs ? (path.includes("?") ? "&" : "?") + qs : "");
       const body = call.body === undefined ? undefined : JSON.stringify(needsSession && bodyObj ? { session: c.session, ...bodyObj } : call.body);
       let res: PluginFetchResponse;
-      try { res = await ctx.fetchUserUrl(userId, url, { method, headers: { "X-Api-Key": c.apiKey, Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(call.headers ?? {}) }, body }); }
+      try { res = await ctx.fetchUserUrl(userId, url, { method, headers: { "X-Api-Key": c.apiKey, Accept: "application/json", ...(body !== undefined ? { "Content-Type": "application/json" } : {}), ...(call.headers ?? {}) }, body, ...(call.timeoutMs ? { timeoutMs: call.timeoutMs } : {}) }); }
       catch { throw new WahaError(0); }
       if (!res.ok) throw new WahaError(res.status, wahaDetail(res));
       try { return res.json() as T; } catch { return null as T; }

@@ -13,6 +13,8 @@ export const FETCH_TIMEOUT_MS = 15_000;
 export const FETCH_MAX_BYTES = 5 * 1024 * 1024;
 /** `ctx.fetchUserUrl` only: self-hosted services (WAHA media) answer with larger files than public APIs. */
 export const USER_FETCH_MAX_BYTES = 24 * 1024 * 1024;
+/** Longest `timeoutMs` a plugin may ask for. */
+export const FETCH_MAX_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
 export interface RouteEntry { method: PluginRouteMethod; segments: string[]; handler: PluginRouteHandler }
 
@@ -20,6 +22,8 @@ export interface ContextDeps {
   pool: Pick<pg.Pool, "query" | "connect">;
   /** The plugin-only secret store. Plugin code never gets the vault. */
   secrets: Pick<PluginSecrets, "resolve" | "set">;
+  /** Backs `ctx.uploads`. */
+  uploads?: { get(userId: string, id: string): import("./sdk.js").PluginUploadFile | null; remove(userId: string, id: string): Promise<void>; url(userId: string, id: string): Promise<string | null> };
   /** Backs `ctx.webhooks.url` (the host owns the token and the public base). */
   webhookUrl?: (name: string) => Promise<string | null>;
   /** A built-in service in use for this plugin (see `PluginIntegration` in host.ts): host-provided settings and install secrets, or null. */
@@ -105,8 +109,8 @@ export function buildContext(manifest: PluginManifest, deps: ContextDeps): Built
     }
     return scrubSecrets(text, variants);
   };
-  async function limitedFetch(u: URL, init: PluginFetchInit, maxBytes = FETCH_MAX_BYTES): Promise<PluginFetchResponse> {
-    const res = await doFetch(u, { method: init.method, headers: init.headers, body: init.body as BodyInit | undefined, redirect: "error", signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  async function limitedFetch(u: URL, init: PluginFetchInit, maxBytes = FETCH_MAX_BYTES, timeoutMs = FETCH_TIMEOUT_MS): Promise<PluginFetchResponse> {
+    const res = await doFetch(u, { method: init.method, headers: init.headers, body: init.body as BodyInit | undefined, redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
     const chunks: Uint8Array[] = [];
     let size = 0;
     if (res.body) {
@@ -291,7 +295,12 @@ export function buildContext(manifest: PluginManifest, deps: ContextDeps): Built
       const origins = keys.flatMap((k) => { try { return typeof saved[k] === "string" ? [new URL(saved[k] as string).origin] : []; } catch { return []; } });
       if (!origins.includes(u.origin)) throw new Error("plugin fetch: address is not one the owner configured in the plugin settings");
       try { (await deps.integration?.())?.onFetch?.(init.method, url); } catch { /* activity tracking never fails a request */ }
-      return limitedFetch(u, init, USER_FETCH_MAX_BYTES);
+      return limitedFetch(u, init, USER_FETCH_MAX_BYTES, Math.min(Math.max(Number(init.timeoutMs) || FETCH_TIMEOUT_MS, 1000), FETCH_MAX_TIMEOUT_MS));
+    },
+    uploads: {
+      get: (userId, uploadId) => deps.uploads?.get(userId, uploadId) ?? null,
+      remove: async (userId, uploadId) => { await deps.uploads?.remove(userId, uploadId); },
+      url: async (userId, uploadId) => (await deps.uploads?.url(userId, uploadId)) ?? null,
     },
     db: {
       query: dbQuery,
