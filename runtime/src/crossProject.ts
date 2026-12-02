@@ -8,7 +8,6 @@ import { HttpError } from "./errors.js";
 
 export const CROSS_MAX_PER_MINUTE = 10;
 export const CROSS_MAX_CHARS = 8_000;
-export const CROSS_MAX_HOPS = 4;
 export const CROSS_DEDUPE_MS = 60_000;
 /** How long a delivered cross-project message counts as the "cause" of whatever the receiver forwards next. */
 export const CROSS_CHAIN_MS = 10 * 60_000;
@@ -39,7 +38,7 @@ export class CrossProjectGuard {
   private readonly inbound = new Map<string, { hop: number; at: number; from: string }>();
   constructor(
     private readonly now: () => number = Date.now,
-    private readonly limits = { perMinute: CROSS_MAX_PER_MINUTE, maxChars: CROSS_MAX_CHARS, maxHops: CROSS_MAX_HOPS, dedupeMs: CROSS_DEDUPE_MS },
+    private readonly limits = { perMinute: CROSS_MAX_PER_MINUTE, maxChars: CROSS_MAX_CHARS, dedupeMs: CROSS_DEDUPE_MS },
   ) {}
 
   /** Throws HttpError when the message must not go out; otherwise records it and returns its hop number. */
@@ -51,7 +50,7 @@ export class CrossProjectGuard {
     // can talk back and forth across projects. Only passing the message on to a third agent counts as another hop.
     const chained = inbound && t - inbound.at < CROSS_CHAIN_MS;
     const hop = !chained ? 1 : inbound.from === toId ? inbound.hop : inbound.hop + 1;
-    if (hop > this.limits.maxHops) throw new HttpError(429, "cross_project_loop", `Refused: this message would be forwarded across projects ${hop} times in a row (limit ${this.limits.maxHops}). Answer the sender directly or tell the user.`);
+    // No cap on forwarding: the hop number is only shown to the receiver. Runaway loops are stopped by the duplicate and per-minute checks below.
     const key = fromId + ">" + toId + ":" + body.trim();
     for (const [k, at] of this.recent) if (t - at >= this.limits.dedupeMs) this.recent.delete(k);
     if (this.recent.has(key)) throw new HttpError(429, "cross_project_duplicate", "Refused: you already sent this exact message to that agent a moment ago. Wait for its reply instead of repeating it.");

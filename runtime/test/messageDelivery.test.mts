@@ -141,7 +141,7 @@ async function setup() {
   const manager = { findLive: (id: string) => live(id), readAgentTurn: () => null, resume: async () => undefined };
   const settings = { get: async () => ({ allowCrossProjectAgents: true }), profile: async () => ({}) };
   const links = { record: async () => undefined, upsert: async () => ({ id: "l" }) };
-  const orchestrator = new Orchestrator(fakePool as never, manager as never, settings as never, links as never, new CrossProjectGuard(() => Date.now(), { perMinute: 1000, maxChars: 8000, maxHops: 1000, dedupeMs: 0 }), new MessageInbox(fakePool as never));
+  const orchestrator = new Orchestrator(fakePool as never, manager as never, settings as never, links as never, new CrossProjectGuard(() => Date.now(), { perMinute: 1000, maxChars: 8000, dedupeMs: 0 }), new MessageInbox(fakePool as never));
   return { db, pool: fakePool, orchestrator, writes, inbox: new MessageInbox(fakePool as never) };
 }
 

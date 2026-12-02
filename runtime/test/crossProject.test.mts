@@ -115,7 +115,7 @@ test("link wires agents of different projects", async () => {
 
 test("rate limit, duplicate and size cap", async () => {
   let t = 1_000_000;
-  const guard = new CrossProjectGuard(() => t, { perMinute: 3, maxChars: 50, maxHops: 4, dedupeMs: 60_000 });
+  const guard = new CrossProjectGuard(() => t, { perMinute: 3, maxChars: 50, dedupeMs: 60_000 });
   const { orchestrator, typed } = harness(true, guard);
   for (let i = 0; i < 3; i++) await orchestrator.ask("u1", A, B, "msg " + i, 10, false);
   await assert.rejects(orchestrator.ask("u1", A, B, "msg 4", 10, false), (e: { code?: string }) => e.code === "cross_project_rate");
@@ -139,17 +139,18 @@ test("a back-and-forth conversation across projects never hits the loop limit; o
   assert.equal(guard.admit("orch", "uteis", "new topic").hop, 2); // a message to someone else after receiving one
 });
 
-test("loop protection stops endless forwarding and identical repeats", () => {
+test("forwarding along a chain is never refused (the hop is only shown); identical repeats still are", () => {
   let t = 5_000;
   const guard = new CrossProjectGuard(() => t);
   assert.equal(guard.admit("a", "b", "one").hop, 1);
   assert.equal(guard.admit("b", "c", "two").hop, 2);
   assert.equal(guard.admit("c", "d", "three").hop, 3);
   assert.equal(guard.admit("d", "e", "four").hop, 4);
-  assert.throws(() => guard.admit("e", "f", "five"), (e: { code?: string }) => e.code === "cross_project_loop");
+  assert.equal(guard.admit("e", "f", "five").hop, 5);
+  assert.equal(guard.admit("f", "g", "six").hop, 6);
   assert.throws(() => guard.admit("a", "b", "one"), (e: { code?: string }) => e.code === "cross_project_duplicate");
   t += 11 * 60_000; // the chain expires
-  assert.equal(guard.admit("e", "f", "five").hop, 1);
+  assert.equal(guard.admit("e", "f", "five again").hop, 1);
 });
 
 test("provenance never carries control characters or brackets from titles", () => {
