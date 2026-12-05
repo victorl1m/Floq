@@ -5,6 +5,10 @@ import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, 
 export interface Entry { category: string; label: string; action: "removed" | "would-remove" | "kept" | "failed"; reason: string; detail: string; bytes?: number; attention?: boolean }
 export interface Report { at: string; dryRun: boolean; trigger: string; durationMs: number; partial: boolean; freedBytes: number; scanned?: number; byCategory?: Record<string, { count: number; bytes: number }>; counts: { removed: number; kept: number; failed: number; attention: number }; entries: Entry[] }
 export interface UsageItem { key: string; label: string; bytes: number; protected: boolean; partial?: boolean }
+export interface FolderEntry { label: string; path: string; bytes: number; root: "home" | "tmp" }
+export interface TopFolders { at: number; entries: FolderEntry[]; partial: boolean; unreadable: number; durationMs: number }
+/** The effective per-category thresholds: days idle, or MB for the package-cache cap. 0 = the category is off. */
+export interface Thresholds { worktreeDays: number; branchDays: number; scratchpadDays: number; buildDays: number; attachmentDays: number; tmpDays: number; historyDays: number; checkpointDays: number; cacheMaxMB: number; orphanDays: number; lowSpacePercent: number }
 export interface HistoryItem { at: string; trigger: string; dryRun: boolean; status: "ok" | "partial" | "failed" | "error"; durationMs: number; scanned: number; removed: number; failed: number; freedBytes: number; freeBefore: number | null; freeAfter: number | null; error?: string }
 export interface StorageSenseState {
   mode: "off" | "report" | "clean";
@@ -16,13 +20,24 @@ export interface StorageSenseState {
   report: Report | null;
   analysis: { at: string; report: Report } | null;
   usage: { at: number; items: UsageItem[]; totalBytes: number } | null;
+  config?: Thresholds;
+  folders?: TopFolders | null;
   history: HistoryItem[];
   lastError: { at: string; trigger: string; message: string } | null;
   activity: { kind: "clean" | "preview" | "scan"; trigger: string; startedAt: number } | null;
   lowSpace: boolean;
 }
 
-export const CATEGORY: Record<string, string> = { worktree: "Merged worktrees", branch: "Orphan branches", scratchpad: "Agent scratchpads", build: "Build output", attachment: "Uploaded attachments", tmp: "Temp files" };
+export const CATEGORY: Record<string, string> = { worktree: "Merged worktrees", branch: "Orphan branches", scratchpad: "Agent scratchpads", build: "Build output", attachment: "Uploaded attachments", tmp: "Temp files", history: "Session history", checkpoint: "Old checkpoints", pkgcache: "Package caches", orphan: "Leftover worktree folders" };
+
+/** The rule of one category as the settings hold it: "idle 30 d", "over 2 GB", or "off". */
+export function rule(key: string, config: Thresholds | undefined): string | null {
+  if (!config) return null;
+  const v = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB, orphan: config.orphanDays }[key];
+  if (v === undefined) return null;
+  if (!v) return "off";
+  return key === "pkgcache" ? `over ${size(v * 1024 * 1024)}` : `idle ${v} d`;
+}
 const MODE: Record<StorageSenseState["mode"], string> = { off: "Off", report: "Report only", clean: "Cleaning automatically" };
 const TRIGGER: Record<string, string> = { schedule: "Daily run", "low-space": "Low-space run", manual: "Manual" };
 
@@ -100,7 +115,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
               : state.lastError ? <Badge variant="destructive">Last run failed</Badge>
               : state.lowSpace ? <Badge variant="destructive">Low space</Badge> : null}
           </div>
-          <p className="text-xs text-muted-foreground">Storage Sense removes what agents leave behind. It never touches Artifacts, transcripts or unsaved work.</p>
+          <p className="text-xs text-muted-foreground">Storage Sense removes what agents leave behind. It never touches running agents, Artifacts or unsaved work.</p>
         </div>
         <Button size="sm" variant="outline" disabled={running || !state.awake} onClick={onScan}>{running ? <IconRefresh className="animate-spin" /> : <IconEye />} Preview</Button>
       </div>
@@ -108,7 +123,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
       {usedPct !== null && (
         <Section title="Disk" aside={<span className={cn("text-xs tabular-nums", state.lowSpace ? "text-destructive" : "text-muted-foreground")} data-testid="ss-free">{state.freePercent !== null ? `${state.freePercent}% free` : ""}{state.disk ? ` · ${size(state.disk.freeBytes)} of ${size(state.disk.totalBytes)}` : ""}</span>}>
           <div role="progressbar" aria-label="Disk used" aria-valuenow={usedPct} aria-valuemin={0} aria-valuemax={100} className="h-2 overflow-hidden rounded-full bg-muted">
-            <div className={cn("h-full rounded-full", state.lowSpace ? "bg-destructive" : "bg-primary")} style={{ width: `${Math.min(100, usedPct)}%` }} />
+            <div data-level={usedPct >= 90 ? "error" : usedPct >= 80 ? "warning" : "ok"} className={cn("h-full rounded-full", usedPct >= 90 || state.lowSpace ? "bg-destructive" : usedPct >= 80 ? "bg-amber-500" : "bg-primary")} style={{ width: `${Math.min(100, usedPct)}%` }} />
           </div>
           <p className="text-xs text-muted-foreground">{state.disk ? `${size(state.disk.totalBytes - state.disk.freeBytes)} used (${usedPct}%)` : `${usedPct}% used`}</p>
         </Section>
@@ -138,6 +153,25 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
         )}
       </Section>
 
+      <Section title="Biggest folders" id="ss-folders" aside={state.folders ? <span className="text-xs text-muted-foreground">as of {ago(state.folders.at, now)}{state.folders.partial ? " · partial" : ""}</span> : undefined}>
+        {!state.folders || state.folders.entries.length === 0 ? <p className="text-sm text-muted-foreground">{running ? "Measuring…" : "Press Preview to find the biggest folders, hidden ones included."}</p> : (
+          <>
+            <ul className="space-y-1.5" data-testid="ss-folders-list">
+              {state.folders.entries.slice(0, 15).map((f) => (
+                <li key={f.root + f.path} className="text-[13px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate font-mono text-xs" title={f.label}>{f.label}</span>
+                    <span className="tabular-nums text-muted-foreground">{size(f.bytes)}</span>
+                  </div>
+                  <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-muted"><div className="h-full rounded-full bg-primary/60" style={{ width: `${Math.max(2, (f.bytes / Math.max(1, state.folders!.entries[0].bytes)) * 100)}%` }} /></div>
+                </li>
+              ))}
+            </ul>
+            {(state.folders.partial || state.folders.unreadable > 0) && <p className="text-xs text-muted-foreground" data-testid="ss-folders-note">{state.folders.partial ? "Measuring ran out of time, so sizes are lower bounds. " : ""}{state.folders.unreadable > 0 ? `${state.folders.unreadable} folder(s) could not be read.` : ""}</p>}
+          </>
+        )}
+      </Section>
+
       <Section title="Can be reclaimed" id="ss-reclaim" aside={analysisReport ? <span className="text-xs text-muted-foreground">preview {ago(Date.parse(analysisReport.at), now)}</span> : undefined}>
         {!analysisReport ? <p className="text-sm text-muted-foreground">{running ? "Looking for what is safe to remove…" : "Press Preview to see what Storage Sense could remove. Nothing is deleted by a preview."}</p>
           : rec.length === 0 ? <p className="text-sm text-muted-foreground" data-testid="ss-nothing">Nothing to clean right now. Everything left is recent, in use or has unsaved work{analysisReport.counts.attention ? ` (${analysisReport.counts.attention} kept for you to review)` : ""}.</p>
@@ -148,7 +182,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
                   <li key={r.key}>
                     <label className="flex cursor-pointer items-center gap-2.5 px-2.5 py-2 text-[13px]">
                       <Checkbox checked={!unticked.has(r.key)} onCheckedChange={() => toggle(r.key)} aria-label={CATEGORY[r.key]} />
-                      <span className="flex-1">{CATEGORY[r.key]} <span className="text-muted-foreground">· {r.count} item{r.count === 1 ? "" : "s"}</span></span>
+                      <span className="flex-1">{CATEGORY[r.key]} <span className="text-muted-foreground">· {r.count} item{r.count === 1 ? "" : "s"}{rule(r.key, state.config) ? ` · ${rule(r.key, state.config)}` : ""}</span></span>
                       <span className="tabular-nums text-muted-foreground">{size(r.bytes)}</span>
                     </label>
                   </li>
@@ -158,6 +192,31 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
             </div>
           )}
       </Section>
+
+      {analysisReport && analysisReport.entries.some((e) => e.attention) && (
+        <Section title="Kept for you to review">
+          <ul className="divide-y divide-border rounded-md border border-border" data-testid="ss-attention">
+            {analysisReport.entries.filter((e) => e.attention).slice(0, 6).map((e) => (
+              <li key={e.category + e.label} className="flex items-start gap-2 px-2.5 py-1.5 text-[13px]">
+                <IconAlertTriangle size={14} className="mt-0.5 shrink-0 text-destructive" />
+                <div className="min-w-0 flex-1"><div className="truncate font-mono text-xs" title={e.label}>{e.label}</div><div className="text-muted-foreground">{e.detail}</div></div>
+                <span className="text-xs tabular-nums text-muted-foreground">{e.bytes ? size(e.bytes) : ""}</span>
+              </li>
+            ))}
+          </ul>
+        </Section>
+      )}
+
+      {state.config && (
+        <Section title="Rules" id="ss-rules">
+          <ul className="grid grid-cols-2 gap-x-4 gap-y-0.5 text-[13px]" data-testid="ss-rules-list">
+            {Object.keys(CATEGORY).map((key) => (
+              <li key={key} className="flex items-baseline justify-between gap-2"><span className="truncate">{CATEGORY[key]}</span><span className={cn("tabular-nums", rule(key, state.config) === "off" ? "text-muted-foreground/60" : "text-muted-foreground")}>{rule(key, state.config)}</span></li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted-foreground">Change them in the Storage Sense settings; 0 turns a rule off.</p>
+        </Section>
+      )}
 
       <Section title="Schedule">
         <p className="text-sm text-muted-foreground" data-testid="ss-schedule">
@@ -205,7 +264,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
           <AlertDialogHeader>
             <AlertDialogTitle>Clean {size(total)}?</AlertDialogTitle>
             <AlertDialogDescription>
-              This permanently removes {picked.reduce((s, r) => s + r.count, 0)} item(s): {picked.map((r) => CATEGORY[r.key].toLowerCase()).join(", ")}. Worktrees with unsaved or unmerged work, live agents, Artifacts and transcripts are always kept.
+              This permanently removes {picked.reduce((s, r) => s + r.count, 0)} item(s): {picked.map((r) => CATEGORY[r.key].toLowerCase()).join(", ")}. Anything with unsaved work or commits that are not on a remote, running agents and Artifacts are always kept.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

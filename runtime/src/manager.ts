@@ -1288,8 +1288,9 @@ export class SessionManager {
     return {
       awakeUserIds: () => [...this.shards.awakeUserIds()],
       homeOf: (userId) => { const handle = this.shards.awakeHandle(userId); return handle ? this.hostHome(handle) : null; },
-      sessions: async (userId) => (await this.pool.query("SELECT id, workspace_id, state, last_active_at FROM agent_sessions WHERE user_id = $1", [userId])).rows.map((r: Record<string, unknown>) => ({
+      sessions: async (userId) => (await this.pool.query("SELECT id, workspace_id, state, last_active_at, provider_session_id, (SELECT COALESCE(array_agg(c.provider_session_id::text), '{}') FROM agent_conversations c WHERE c.session_id = agent_sessions.id) AS conversation_ids FROM agent_sessions WHERE user_id = $1", [userId])).rows.map((r: Record<string, unknown>) => ({
         id: String(r.id), workspaceId: r.workspace_id ? String(r.workspace_id) : null,
+        providerIds: [r.provider_session_id, ...(Array.isArray(r.conversation_ids) ? r.conversation_ids : [])].filter((x): x is string => typeof x === "string" && x.length > 0),
         // A session still held in memory counts as live whatever its row says.
         state: this.live.get(String(r.id))?.isAlive ? "running" : String(r.state),
         lastActiveMs: r.last_active_at ? new Date(r.last_active_at as string).getTime() : 0,

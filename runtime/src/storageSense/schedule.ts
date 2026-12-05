@@ -8,7 +8,7 @@ function days(v: unknown, dflt: number, max = 3650): number {
   return Math.min(Math.max(Math.floor(v), 0), max);
 }
 
-const CATEGORY_KEY: Record<Category, keyof StorageSenseConfig> = { worktree: "worktreeDays", branch: "branchDays", scratchpad: "scratchpadDays", build: "buildDays", attachment: "attachmentDays", tmp: "tmpDays" };
+const CATEGORY_KEY: Record<Category, keyof StorageSenseConfig> = { worktree: "worktreeDays", branch: "branchDays", scratchpad: "scratchpadDays", build: "buildDays", attachment: "attachmentDays", tmp: "tmpDays", history: "historyDays", checkpoint: "checkpointDays", pkgcache: "cacheMaxMB", orphan: "orphanDays" };
 
 /** The config with every category outside `only` switched off (0 days). A category that is already off stays off. */
 export function restrictConfig(config: StorageSenseConfig, only: readonly string[] | undefined): StorageSenseConfig {
@@ -36,6 +36,10 @@ export function effectiveConfig(settings: Record<string, unknown>): { mode: Mode
       buildDays: days(settings.buildDays, DEFAULT_CONFIG.buildDays),
       attachmentDays: days(settings.attachmentDays, DEFAULT_CONFIG.attachmentDays),
       tmpDays: days(settings.tmpDays, DEFAULT_CONFIG.tmpDays),
+      historyDays: days(settings.historyDays, DEFAULT_CONFIG.historyDays),
+      checkpointDays: days(settings.checkpointDays, DEFAULT_CONFIG.checkpointDays),
+      cacheMaxMB: days(settings.cacheMaxMB, DEFAULT_CONFIG.cacheMaxMB, 10_000_000),
+      orphanDays: days(settings.orphanDays, DEFAULT_CONFIG.orphanDays),
       lowSpacePercent: days(settings.lowSpacePercent, DEFAULT_CONFIG.lowSpacePercent, 90),
     },
   };

@@ -2,10 +2,16 @@ import { lstat } from "node:fs/promises";
 import { join } from "node:path";
 import { assertCanDelete, defaultBranch, deleteWorktree, inspectWorktree, parseWorktrees, type RunGit } from "../worktreeDelete.js";
 import { safeRelative } from "../shard.js";
-import { summarizeByCategory, decideBranch, decideFs, decideWorktree, isFloqBranch, isManagedWorktreePath, trimEntries, type BranchCandidate, type Decision, type ReportEntry, type StorageSenseConfig, type StorageSenseReport, type WorktreeCandidate } from "./plan.js";
-import { removeFsEntry, scanFs } from "./scan.js";
+import { summarizeByCategory, decideBranch, decideFs, decideOrphan, decidePkgCaches, decideWorktree, isFloqBranch, isManagedWorktreePath, trimEntries, type BranchCandidate, type Decision, type FsCandidate, type PkgCacheCandidate, type ReportEntry, type StorageSenseConfig, type StorageSenseReport, type WorktreeCandidate } from "./plan.js";
+import { removeFsEntry, scanFs, type ScanContext } from "./scan.js";
+import { gatherOrphans } from "./orphans.js";
+import { scanProcUse } from "./procUse.js";
 
-export interface SessionRow { id: string; workspaceId: string | null; state: string; lastActiveMs: number }
+export interface SessionRow {
+  id: string; workspaceId: string | null; state: string; lastActiveMs: number;
+  /** Ids the provider files use for this session (Claude conversation id, Codex or other provider session id). Scratch folders and transcripts are named after these, not after the Floq id. */
+  providerIds?: string[];
+}
 export interface WorkspaceRow { id: string; projectId: string; cwd: string; projectCwd: string; isWorktree: boolean; available: boolean; createdMs: number }
 
 /** What the cleanup needs from the runtime. Implemented by the session manager; faked in tests. */
@@ -96,6 +102,7 @@ export class StorageSense {
         await this.worktrees(userId, home, config, options, sessions, workspaces, now, record, timeUp);
         await this.branches(userId, config, options, sessions, workspaces, now, record, timeUp);
         await this.files(userId, home, config, options, sessions, now, deadline, record, timeUp);
+        await this.orphans(userId, home, config, options, sessions, workspaces, now, deadline, record, timeUp);
 
         const counts = { removed: 0, kept: 0, failed: 0, attention: 0 };
         for (const e of entries) {
@@ -206,26 +213,91 @@ export class StorageSense {
   }
 
   private async files(userId: string, home: string, config: StorageSenseConfig, options: RunOptions, sessions: SessionRow[], now: number, deadline: number, record: (d: Decision, o: "removed" | "failed" | null, extra?: string) => void, timeUp: () => boolean): Promise<void> {
-    const sessionMap = new Map(sessions.map((s) => [s.id.toLowerCase(), { live: LIVE.has(s.state), lastActiveMs: s.lastActiveMs }]));
-    const candidates = await scanFs({ home, sessions: sessionMap, deadline, attachmentsEnabled: config.attachmentDays > 0, tmpEnabled: config.tmpDays > 0, scratchpadsEnabled: config.scratchpadDays > 0, buildEnabled: config.buildDays > 0 });
+    const sessionMap = sessionIndex(sessions);
+    const flags = (only?: string): Pick<ScanContext, "attachmentsEnabled" | "tmpEnabled" | "scratchpadsEnabled" | "buildEnabled" | "historyEnabled" | "checkpointEnabled" | "pkgcacheEnabled"> => ({
+      attachmentsEnabled: config.attachmentDays > 0 && (!only || only === "attachment"), tmpEnabled: config.tmpDays > 0 && (!only || only === "tmp"), scratchpadsEnabled: config.scratchpadDays > 0 && (!only || only === "scratchpad"),
+      buildEnabled: config.buildDays > 0 && (!only || only === "build"), historyEnabled: config.historyDays > 0 && (!only || only === "history"), checkpointEnabled: config.checkpointDays > 0 && (!only || only === "checkpoint"), pkgcacheEnabled: config.cacheMaxMB > 0 && (!only || only === "pkgcache"),
+    });
+    const use = await scanProcUse(Math.min(deadline, Date.now() + 5_000));
+    const candidates = await scanFs({ home, sessions: sessionMap, deadline, use, ...flags() });
+    const caches = candidates.filter((c): c is PkgCacheCandidate => c.category === "pkgcache");
+    const cacheDecisions = new Map<FsCandidate, Decision<FsCandidate>>(decidePkgCaches(caches, config, now).map((d) => [d.item, d]));
     for (const c of candidates) {
       if (timeUp()) return;
-      const decision = decideFs(c, config, now);
+      const decision = c.category === "pkgcache" ? cacheDecisions.get(c)! : decideFs(c, config, now);
       if (decision.action === "keep" || options.dryRun) { record(decision, null); continue; }
       try {
         // Re-inspect right before deleting: a file touched since the scan postpones the removal to the next run.
-        const [fresh] = (await scanOne(home, c, sessionMap, deadline));
-        if (!fresh || decideFs(fresh, config, options.now ?? Date.now()).action !== "remove") { record(fresh ? decideFs(fresh, config, options.now ?? Date.now()) : decision, null); continue; }
+        const fresh = await this.recheck(home, c, config, sessionMap, deadline, options.now ?? Date.now(), flags(c.category));
+        if (!fresh || fresh.action !== "remove") { record(fresh ?? decision, null); continue; }
         removeFsEntry(home, c.path);
         record(decision, "removed");
       } catch (error) { record(decision, "failed", `Could not remove: ${msg(error)}`); }
     }
   }
+
+  private async recheck(home: string, c: FsCandidate, config: StorageSenseConfig, sessions: ScanContext["sessions"], deadline: number, now: number, flags: Partial<ScanContext>): Promise<Decision<FsCandidate> | null> {
+    const use = await scanProcUse(Math.min(deadline, Date.now() + 5_000));
+    const all = await scanFs({ home, sessions, deadline, use, attachmentsEnabled: false, tmpEnabled: false, scratchpadsEnabled: false, ...flags });
+    if (c.category === "pkgcache") {
+      const decided = decidePkgCaches(all.filter((x): x is PkgCacheCandidate => x.category === "pkgcache"), config, now);
+      return decided.find((d) => d.item.path === c.path) ?? null;
+    }
+    const fresh = all.find((x) => x.path === c.path);
+    return fresh ? decideFs(fresh, config, now) : null;
+  }
+
+  /** Leftover folders in .floq/worktrees that git no longer lists. `git worktree prune` first (it only drops git's records of folders that are gone), then judge each folder. */
+  private async orphans(userId: string, home: string, config: StorageSenseConfig, options: RunOptions, sessions: SessionRow[], workspaces: WorkspaceRow[], now: number, deadline: number, record: (d: Decision, o: "removed" | "failed" | null, extra?: string) => void, timeUp: () => boolean): Promise<void> {
+    if (!(config.orphanDays > 0)) return;
+    const run: RunGit = (cwd, args) => this.host.git(userId, cwd, args);
+    const projects = new Map<string, string>();
+    const referenced = new Set<string>();
+    for (const w of workspaces) {
+      try { projects.set(w.projectId, safeRelative(w.projectCwd)); if (isManagedWorktreePath(safeRelative(w.cwd))) referenced.add(safeRelative(w.cwd)); } catch { /* skip */ }
+    }
+    for (const [projectId, projectCwd] of projects) {
+      if (timeUp()) return;
+      try {
+        const args = options.dryRun ? ["worktree", "prune", "--dry-run", "-v"] : ["worktree", "prune", "-v"];
+        const pruned = options.dryRun ? await run(projectCwd, args) : await this.host.withProject(userId, projectId, () => run(projectCwd, args));
+        const lines = pruned.stdout.split(/\r?\n/).filter((l) => /^Removing worktrees\//.test(l));
+        if (pruned.exitCode === 0 && lines.length) {
+          const d: Decision = { category: "orphan", label: `git worktree prune (${projectCwd})`, action: "remove", reason: "eligible", detail: `Drops git's records of ${lines.length} worktree folder(s) that are gone`, attention: false, item: null };
+          record(d, options.dryRun ? null : "removed");
+        }
+      } catch { /* project not reachable */ }
+    }
+    const found = await gatherOrphans({ home, projects: [...new Set(projects.values())], referenced, run, deadline });
+    for (const c of found) {
+      if (timeUp()) return;
+      const decision = decideOrphan(c, config, now);
+      if (decision.action === "keep" || options.dryRun) { record(decision, null); continue; }
+      try {
+        const [fresh] = await gatherOrphans({ home, projects: [...new Set(projects.values())], referenced, run, deadline, only: c.path });
+        const again = fresh ? decideOrphan(fresh, config, options.now ?? Date.now()) : null;
+        if (!again || again.action !== "remove") { record(again ?? decision, null); continue; }
+        removeFsEntry(home, c.path);
+        record(decision, "removed");
+      } catch (error) { record(decision, "failed", `Could not remove: ${msg(error)}`); }
+    }
+    void sessions;
+  }
 }
 
-async function scanOne(home: string, c: { category: string; path: string }, sessions: Map<string, { live: boolean; lastActiveMs: number }>, deadline: number) {
-  const all = await scanFs({ home, sessions, deadline, attachmentsEnabled: c.category === "attachment", tmpEnabled: c.category === "tmp", scratchpadsEnabled: c.category === "scratchpad", buildEnabled: c.category === "build" });
-  return all.filter((x) => x.path === c.path);
+/** Every id a provider file can be named after (Floq session id, Claude conversation id, provider session id) -> the session's state. */
+export function sessionIndex(sessions: SessionRow[]): ScanContext["sessions"] {
+  const map: ScanContext["sessions"] = new Map();
+  for (const s of sessions) {
+    const info = { live: LIVE.has(s.state), sleeping: s.state === "sleeping", lastActiveMs: s.lastActiveMs };
+    for (const id of [s.id, ...(s.providerIds ?? [])]) {
+      const key = id.toLowerCase();
+      const prev = map.get(key);
+      // The same id on two sessions: any live one wins, otherwise the most recently active.
+      if (!prev || (info.live && !prev.live) || (info.live === prev.live && info.lastActiveMs > prev.lastActiveMs)) map.set(key, info);
+    }
+  }
+  return map;
 }
 
 function msg(error: unknown): string { return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200); }

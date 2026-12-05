@@ -9,7 +9,7 @@ export interface UsageItem {
   key: UsageKey;
   label: string;
   bytes: number;
-  /** Storage Sense never removes this (Artifacts, transcripts, checkpoints, project checkouts). */
+  /** Storage Sense never removes this (Artifacts, project checkouts, browser profiles). Caches, session history and checkpoints are cleaned only by their own rules. */
   protected: boolean;
   /** The size is a lower bound: du hit its time limit. */
   partial?: boolean;
@@ -25,10 +25,10 @@ const SPECS: Spec[] = [
   { key: "scratchpads", label: "Agent scratchpads", paths: [], protected: false },
   { key: "temp", label: "Temp files", paths: [".floq/tmp"], protected: false, minus: "scratchpads" },
   { key: "uploads", label: "Uploaded attachments", paths: [".floq/attachments"], protected: false },
-  { key: "caches", label: "Caches and package stores", paths: [".cache", ".npm", ".cargo/registry", ".floq/apt", ".local/share/pnpm"], protected: true },
-  { key: "checkpoints", label: "Checkpoints", paths: [".floq/checkpoints"], protected: true },
+  { key: "caches", label: "Caches and package stores", paths: [".cache", ".npm", ".cargo/registry", ".floq/apt", ".local/share/pnpm"], protected: false },
+  { key: "checkpoints", label: "Checkpoints", paths: [".floq/checkpoints"], protected: false },
   { key: "artifacts", label: "Artifacts", paths: ["Artifacts"], protected: true },
-  { key: "transcripts", label: "Transcripts and agent history", paths: [".claude", ".floq/codex", ".floq/opencode"], protected: true },
+  { key: "transcripts", label: "Transcripts and agent history", paths: [".claude", ".floq/codex", ".floq/opencode"], protected: false },
   { key: "browser", label: "Browser profiles", paths: [".floq/browser"], protected: true },
 ];
 

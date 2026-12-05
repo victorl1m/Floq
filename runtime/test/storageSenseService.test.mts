@@ -122,7 +122,8 @@ test("files: stale attachments and scratchpads go; symlinks, Artifacts, checkpoi
     assert.equal(readFileSync(join(outside, "precious.txt"), "utf8"), "keep");
     assert.equal(find(r, D)!.action, "removed"); assert.equal(existsSync(join(f.home, ".floq/tmp/claude-1000/-proj", D)), false);
     assert.equal(find(r, E)!.reason, "agent_live"); assert.equal(existsSync(pad(E)), true);
-    assert.equal(find(r, "tmp/venv")!.reason, "lock_file");
+    // A lock file only protects an idle entry while a process may hold it; /proc shows nobody does, so it is cleaned (see the in-use test in storageSenseExtendedFs).
+    assert.equal(find(r, "tmp/venv")!.action, "removed");
     assert.equal(readFileSync(join(f.home, "Artifacts/x/report.md"), "utf8"), "keep");
     assert.equal(readFileSync(join(f.home, ".floq/checkpoints/s/t.jsonl"), "utf8"), "keep");
     assert.ok(r.freedBytes >= 100);

@@ -18,22 +18,51 @@ for (const theme of ['light', 'dark']) {
     await expect(rows.first()).toContainText('Projects and checkouts');
     const sizes = await rows.evaluateAll((els) => els.map((e) => e.textContent ?? ''));
     expect(sizes.length).toBe(7);
-    await expect(page.getByTestId('ss-reclaim-list').locator('li')).toHaveCount(4);
-    await expect(page.getByRole('button', { name: /^Clean 10 GB/ })).toBeVisible();
+    await expect(page.getByTestId('ss-reclaim-list').locator('li')).toHaveCount(6);
+    await expect(page.getByRole('button', { name: /^Clean 19 GB/ })).toBeVisible();
+    // each category shows its own rule
+    await expect(page.getByTestId('ss-reclaim-list')).toContainText('idle 60 d');
+    await expect(page.getByTestId('ss-reclaim-list')).toContainText('over 2.0 GB');
     // untick builds: the total follows
     await page.getByRole('checkbox', { name: 'Build output' }).click();
-    await expect(page.getByRole('button', { name: /^Clean 7.0 GB/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: /^Clean 15 GB/ })).toBeVisible();
     await expect(page.getByTestId('ss-last')).toContainText('freed 2.4 GB');
     await expect(page.getByTestId('ss-schedule')).toContainText('Cleaning automatically');
     await page.screenshot({ path: `${ART}/storage-sense-popover-${theme}.png`, fullPage: true });
-    await page.getByRole('button', { name: /^Clean 7.0 GB/ }).click();
+    await page.getByRole('button', { name: /^Clean 15 GB/ }).click();
     const dialog = page.getByRole('alertdialog');
-    await expect(dialog).toContainText('Clean 7.0 GB?');
-    await expect(dialog).toContainText('Artifacts and transcripts are always kept');
-    await dialog.getByRole('button', { name: /^Clean 7.0 GB/ }).click();
-    expect(await page.evaluate(() => (window as any).__cleaned)).toEqual([['worktree', 'scratchpad', 'attachment']]);
+    await expect(dialog).toContainText('Clean 15 GB?');
+    await expect(dialog).toContainText('commits that are not on a remote');
+    await dialog.getByRole('button', { name: /^Clean 15 GB/ }).click();
+    expect(await page.evaluate(() => (window as any).__cleaned)).toEqual([['worktree', 'history', 'pkgcache', 'scratchpad', 'attachment']]);
   });
 }
+
+for (const theme of ['light', 'dark']) {
+  test(`biggest folders: top rows sorted by size with hidden folders and /tmp, attention list and per-category rules (${theme})`, async ({ page }) => {
+    await open(page, theme, 'case=rich');
+    const rows = page.getByTestId('ss-folders-list').locator('li');
+    await expect(rows).toHaveCount(10);
+    await expect(rows.first()).toContainText('~/.floq/projects');
+    await expect(rows.first()).toContainText('61 GB');
+    await expect(page.getByTestId('ss-folders-list')).toContainText('~/.cache/ms-playwright');
+    await expect(page.getByTestId('ss-folders-list')).toContainText('/tmp/skills-4f9a2c');
+    const sizes = await rows.evaluateAll((els) => els.map((e) => e.querySelector('.tabular-nums')?.textContent ?? ''));
+    expect(sizes[0]).toBe('61 GB'); expect(sizes[sizes.length - 1]).toBe('640 MB');
+    await expect(page.getByTestId('ss-attention')).toContainText('not on any remote');
+    await expect(page.getByTestId('ss-rules-list')).toContainText('Session history');
+    await expect(page.getByTestId('ss-rules-list')).toContainText('Leftover worktree folders');
+    await expect(page.getByTestId('ss-rules-list').locator('li', { hasText: 'Leftover worktree folders' })).toContainText('off');
+    await expect(page.locator('[data-level]')).toHaveAttribute('data-level', 'warning');
+    await page.screenshot({ path: `${ART}/storage-sense-biggest-folders-${theme}.png`, fullPage: true });
+  });
+}
+
+test('a partial biggest-folders measurement says so', async ({ page }) => {
+  await open(page, 'light', 'case=partial');
+  await expect(page.getByTestId('ss-folders-note')).toContainText('lower bounds');
+  await expect(page.getByTestId('ss-folders-note')).toContainText('2 folder(s) could not be read');
+});
 
 test('a failed automatic run shows its reason, the history and "no cleanup finished yet"', async ({ page }) => {
   await open(page, 'light', 'case=error');

@@ -42,6 +42,7 @@ import { Automations } from "./automations.js";
 import { TaskScheduler } from "./taskScheduler.js";
 import { StorageSense } from "./storageSense/service.js";
 import { measureUsage } from "./storageSense/usage.js";
+import { topFolders } from "./storageSense/folders.js";
 import { PluginHost, publicBaseFrom } from "./plugins/host.js";
 import { BUILTIN_PLUGINS } from "./plugins/index.js";
 import { BuiltinWhatsapp, WHATSAPP_PLUGIN_ID, builtinWhatsappFromEnv, engineDocker, whatsappIntegration } from "./whatsappServer.js";
@@ -226,6 +227,7 @@ const mountStormGuard = new RestartStormGuard();
     freePercent: (userId) => host.freePercent(userId),
     disk: (userId) => host.disk(userId),
     measureUsage: async (userId, budgetMs) => { const home = host.homeOf(userId); return home ? measureUsage(home, { budgetMs }) : null; },
+    topFolders: async (userId, budgetMs) => { const home = host.homeOf(userId); return home ? topFolders(home, { budgetMs }) : null; },
     notify: async (userId, note) => { await notifications.create(userId, { title: note.title, body: note.body, level: note.level, category: "system" }); },
   });
 }

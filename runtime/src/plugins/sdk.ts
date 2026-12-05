@@ -273,7 +273,9 @@ export interface PluginStorageSense {
   /** What takes space in the user's awake home, by category (du, bounded by budgetMs); null while asleep or locked. */
   measureUsage?(userId: string, budgetMs: number): Promise<import("../storageSense/usage.js").Usage | null>;
   /** Sends a notification (category system) to the user. */
-  notify(userId: string, note: { title: string; body: string; level: "info" | "warning" }): Promise<void>;
+  notify(userId: string, note: { title: string; body: string; level: "info" | "warning" | "error" }): Promise<void>;
+  /** The biggest folders under the home and /tmp (du, bounded by budgetMs); null while asleep or locked. */
+  topFolders?(userId: string, budgetMs: number): Promise<import("../storageSense/folders.js").TopFolders | null>;
 }
 
 export interface PluginContext {

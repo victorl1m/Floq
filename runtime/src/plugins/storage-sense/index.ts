@@ -1,5 +1,6 @@
 import { definePlugin } from "../sdk.js";
 import { CATEGORIES, summarize, trimEntries, type StorageSenseReport } from "../../storageSense/plan.js";
+import { nextAlert, type AlertState } from "../../storageSense/diskAlerts.js";
 import { dueTrigger, effectiveConfig, nextRunAt, restrictConfig } from "../../storageSense/schedule.js";
 
 const CHECK_MS = 5 * 60_000;
@@ -12,7 +13,7 @@ export const storageSenseManifest = {
   version: "1.0.0",
   apiVersion: 1,
   tier: "core",
-  description: "Automatically and safely removes what agents leave behind in your home: merged worktrees, orphan branches, old scratchpads, uploads and temp files. Never touches Artifacts, transcripts, checkpoints or unsaved work.",
+  description: "Automatically and safely removes what agents leave behind in your home: merged worktrees, orphan branches, old scratchpads, uploads, temp files, build output, history of ended sessions, package caches over a size cap and leftover worktree folders. Never touches Artifacts, running sessions or unsaved work (commits that are not on a remote are always kept). Warns you when the disk passes 80% and 90%.",
   icon: "IconTrash",
   scope: "user",
   settings: [
@@ -22,7 +23,12 @@ export const storageSenseManifest = {
     { key: "scratchpadDays", type: "number", label: "Agent scratchpads of ended sessions (days)", description: "Default 7, 0 = never." },
     { key: "buildDays", type: "number", label: "Build output unused for (days)", description: "Folders marked with a CACHEDIR.TAG, such as Rust target/, in projects and workspaces. They are rebuilt on the next build. Default 14, 0 = never." },
     { key: "attachmentDays", type: "number", label: "Uploaded attachments (days)", description: "Default 60, 0 = never." },
-    { key: "tmpDays", type: "number", label: "Other temp files (days)", description: "Entries in your persistent /tmp. Default 14, 0 = never." },
+    { key: "tmpDays", type: "number", label: "Other temp files (days)", description: "Entries in your persistent /tmp that nothing is using. Default 3, 0 = never." },
+    { key: "historyDays", type: "number", label: "History of sessions not running (days)", description: "Codex session folders and Claude Code transcripts of sessions that are not running or sleeping, idle this long. A removed session can no longer be resumed. Default 60, 0 = never." },
+    { key: "checkpointDays", type: "number", label: "Old checkpoints (days)", description: "Superseded checkpoint generations, and checkpoints of sessions that no longer exist. The newest checkpoint of an existing session is always kept. Default 30, 0 = never." },
+    { key: "cacheMaxMB", type: "number", label: "Package caches size cap (MB)", description: "npm, npx and pip caches together. Emptied (they refill on demand) only when over this size and not in use. Default 2048, 0 = never." },
+    { key: "orphanDays", type: "number", label: "Leftover worktree folders (days)", description: "Folders in .floq/worktrees that git no longer lists, idle this long. Kept (and reported) when they hold commits that are not on a remote or uncommitted files. Also runs git worktree prune. Default 14, 0 = never." },
+    { key: "diskAlerts", type: "boolean", label: "Warn me when the disk is nearly full", description: "A warning at 80% used and an error at 90%, at most once a day each. Default on." },
     { key: "notify", type: "boolean", label: "Notify me after cleanups", description: "Send a notification when a run removes something or keeps something that needs your attention. Default off; the footer button always shows the last report." },
     { key: "lowSpacePercent", type: "number", label: "Also clean when free space is below (%)", description: "Checked every 15 minutes, at most one extra run per hour. Default 15, 0 = never." },
   ],
@@ -35,6 +41,7 @@ const timers = new Set<ReturnType<typeof setTimeout>>();
 const HISTORY_MAX = 20;
 const ANALYSIS_STALE_MS = 30 * 60_000;
 const USAGE_BUDGET_MS = 45_000;
+const FOLDERS_BUDGET_MS = 40_000;
 
 export interface HistoryItem { at: string; trigger: StorageSenseReport["trigger"]; dryRun: boolean; status: "ok" | "partial" | "failed" | "error"; durationMs: number; scanned: number; removed: number; failed: number; freedBytes: number; freeBefore: number | null; freeAfter: number | null; error?: string }
 interface Activity { kind: "clean" | "preview" | "scan"; trigger: StorageSenseReport["trigger"]; startedAt: number }
@@ -104,11 +111,13 @@ export default definePlugin({
       scannedAt.set(userId, Date.now());
       const job = (async () => {
         ctx.log.info("storage sense scan started", {});
-        const [usage] = await Promise.all([
+        const [usage, folders] = await Promise.all([
           ctx.storageSense.measureUsage?.(userId, USAGE_BUDGET_MS).catch((e) => { ctx.log.warn("storage sense usage failed", { error: shortError(e) }); return null; }) ?? Promise.resolve(null),
+          ctx.storageSense.topFolders?.(userId, FOLDERS_BUDGET_MS).catch((e) => { ctx.log.warn("storage sense folders failed", { error: shortError(e) }); return null; }) ?? Promise.resolve(null),
           runFor(userId, "manual", { dryRun: true }).catch(() => null),
         ]);
         if (usage) await ctx.kv.set(userId, "usage", usage);
+        if (folders) await ctx.kv.set(userId, "folders", folders);
         ctx.log.info("storage sense scan finished", { items: usage?.items.length ?? 0, totalBytes: usage?.totalBytes ?? 0, durationMs: usage?.durationMs ?? 0 });
       })().catch((e) => ctx.log.warn("storage sense scan failed", { error: shortError(e) })).finally(() => { analyzing.delete(userId); ctx.events.publish(userId, "report", { at: new Date().toISOString() }); });
       analyzing.set(userId, job);
@@ -119,11 +128,11 @@ export default definePlugin({
       const settings = await ctx.settings.get(userId);
       const { mode, config } = effectiveConfig(settings);
       const awake = ctx.storageSense.awakeUserIds().includes(userId);
-      const [disk, free, lastRunAt, report, analysis, usage, lastError, hist] = await Promise.all([
+      const [disk, free, lastRunAt, report, analysis, usage, lastError, hist, folders] = await Promise.all([
         awake ? (ctx.storageSense.disk?.(userId) ?? Promise.resolve(null)).catch(() => null) : Promise.resolve(null),
         awake ? ctx.storageSense.freePercent(userId).catch(() => null) : Promise.resolve(null),
-        ctx.kv.get(userId, "lastRunAt"), ctx.kv.get(userId, "report"), ctx.kv.get(userId, "analysis"), ctx.kv.get(userId, "usage"), ctx.kv.get(userId, "lastError"), history(userId),
-      ]) as [{ totalBytes: number; freeBytes: number } | null, number | null, number | null | undefined, StorageSenseReport | null | undefined, { at: string; report: StorageSenseReport } | null | undefined, { at: number } | null | undefined, unknown, HistoryItem[]];
+        ctx.kv.get(userId, "lastRunAt"), ctx.kv.get(userId, "report"), ctx.kv.get(userId, "analysis"), ctx.kv.get(userId, "usage"), ctx.kv.get(userId, "lastError"), history(userId), ctx.kv.get(userId, "folders"),
+      ]) as [{ totalBytes: number; freeBytes: number } | null, number | null, number | null | undefined, StorageSenseReport | null | undefined, { at: string; report: StorageSenseReport } | null | undefined, { at: number } | null | undefined, unknown, HistoryItem[], unknown];
       // Keep the analysis fresh without the user asking: first open, or older than half an hour, in the background.
       const analysisAt = analysis ? Date.parse(analysis.at) : 0;
       const usageAt = usage?.at ?? 0;
@@ -134,7 +143,7 @@ export default definePlugin({
       return {
         mode, config, awake, freePercent: free, disk,
         lastRunAt: lastRun, nextRunAt: nextRunAt({ now: Date.now(), mode, lastRunAt: lastRun }),
-        report: report ?? null, analysis: analysis ?? null, usage: usage ?? null, history: hist, lastError: lastError ?? null, activity: running,
+        report: report ?? null, analysis: analysis ?? null, usage: usage ?? null, history: hist, lastError: lastError ?? null, activity: running, folders: folders ?? null,
         lowSpace: free !== null && config.lowSpacePercent > 0 && free < Math.max(config.lowSpacePercent, 15),
       };
     });
@@ -160,6 +169,21 @@ export default definePlugin({
       return { started: true };
     });
 
+    /** Warning at 80 % used, error at 90 %; each at most once per day (see diskAlerts.ts). Never wakes a sleeping home. */
+    const checkDiskAlerts = async (userId: string): Promise<void> => {
+      if ((await ctx.settings.get(userId)).diskAlerts === false) return;
+      const free = await ctx.storageSense.freePercent(userId).catch(() => null);
+      const used = free === null ? null : Math.round((100 - free) * 10) / 10;
+      const prev = (await ctx.kv.get(userId, "alerts")) as AlertState | null | undefined;
+      const { notify, state } = nextAlert(prev, used, Date.now());
+      if (notify) {
+        try { await ctx.storageSense.notify(userId, notify); }
+        catch (e) { ctx.log.warn("disk alert notify failed", { error: shortError(e) }); state.sent = prev?.sent ?? {}; } // not delivered: try again at the next check
+        ctx.log.info("storage sense disk alert", { level: notify.level, usedPercent: used });
+      }
+      await ctx.kv.set(userId, "alerts", state);
+    };
+
     // Daily per awake shard, plus the low-space trigger. Never wakes a sleeping home. One user at a time; runs never overlap.
     // Checked every few minutes (a shard that wakes up is picked up quickly) and once shortly after start.
     const sweep = async (): Promise<void> => {
@@ -169,6 +193,7 @@ export default definePlugin({
       for (const userId of users) {
         if (!awake.has(userId)) continue;
         try {
+          await checkDiskAlerts(userId).catch((e) => ctx.log.warn("storage sense disk alert failed", { error: shortError(e) }));
           const { mode, config } = effectiveConfig(await ctx.settings.get(userId));
           if (mode === "off") continue;
           const lastRunAt = (await ctx.kv.get(userId, "lastRunAt")) as number | null | undefined;

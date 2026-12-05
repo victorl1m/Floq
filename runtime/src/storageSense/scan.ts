@@ -1,7 +1,9 @@
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { openHomeDir, removeHomeTree } from "../shard.js";
-import type { FsCandidate } from "./plan.js";
+import type { FsCandidate, PkgCacheCandidate } from "./plan.js";
+import { isHeld, type ProcUse } from "./procUse.js";
+import { duBytes } from "./usage.js";
 
 /** Bounds for one candidate's inspection; hitting either keeps the candidate (never deletes on a partial view). */
 const MAX_ENTRIES = 20_000;
@@ -48,12 +50,17 @@ export async function inspectEntry(path: string, device: number, deadline: numbe
 export interface ScanContext {
   home: string;
   /** session id -> state, for scratchpads. */
-  sessions: Map<string, { live: boolean; lastActiveMs: number }>;
+  sessions: Map<string, { live: boolean; lastActiveMs: number; /** Sleeping (resumable, nothing running): live for history, but its scratch data may go once idle long enough. */ sleeping?: boolean }>;
   deadline: number;
   attachmentsEnabled: boolean;
   tmpEnabled: boolean;
   scratchpadsEnabled: boolean;
   buildEnabled?: boolean;
+  historyEnabled?: boolean;
+  checkpointEnabled?: boolean;
+  pkgcacheEnabled?: boolean;
+  /** What processes hold open right now (see procUse.ts); without it nothing is judged in use. */
+  use?: ProcUse;
 }
 
 const CACHEDIR_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55";
@@ -80,11 +87,17 @@ async function children(home: string, rel: string): Promise<{ names: string[]; d
   } catch { return null; } finally { held.close(); }
 }
 
-async function candidate(category: FsCandidate["category"], home: string, rel: string, device: number, deadline: number, session?: FsCandidate["session"]): Promise<FsCandidate> {
+async function candidate(category: FsCandidate["category"], home: string, rel: string, device: number, deadline: number, session?: FsCandidate["session"], use?: ProcUse): Promise<FsCandidate> {
   const w = await inspectEntry(join(home, rel), device, deadline);
   let topMs: number | undefined;
   try { topMs = (await lstat(join(home, rel))).mtimeMs; } catch { /* gone */ }
-  return { category, path: rel, isSymlink: w.isSymlink, isDirectory: w.isDirectory, sameDevice: w.sameDevice, newestMs: w.newestMs, hasLock: w.hasLock, bytes: w.bytes, session, topMs };
+  return { category, path: rel, isSymlink: w.isSymlink, isDirectory: w.isDirectory, sameDevice: w.sameDevice, newestMs: w.newestMs, hasLock: w.hasLock, bytes: w.bytes, session, topMs, inUse: use ? isHeld(use, home, rel) : undefined };
+}
+
+function sessionOf(sessions: ScanContext["sessions"], id: string, scratch = false): NonNullable<FsCandidate["session"]> {
+  const known = sessions.get(id.toLowerCase());
+  if (!known) return { state: "missing", lastActiveMs: null };
+  return { state: known.live && !(scratch && known.sleeping) ? "live" : "ended", lastActiveMs: known.lastActiveMs };
 }
 
 /** Everything under the persistent /tmp, attachments and agent scratchpads that could be cleaned, as plain facts. */
@@ -95,7 +108,7 @@ export async function scanFs(ctx: ScanContext): Promise<FsCandidate[]> {
     const root = await children(ctx.home, ".floq/attachments");
     for (const name of root?.names ?? []) {
       if (Date.now() > ctx.deadline) break;
-      if (UUID.test(name)) out.push(await candidate("attachment", ctx.home, `.floq/attachments/${name}`, root!.device, ctx.deadline));
+      if (UUID.test(name)) out.push(await candidate("attachment", ctx.home, `.floq/attachments/${name}`, root!.device, ctx.deadline, undefined, ctx.use));
     }
   }
   const tmp = await children(ctx.home, ".floq/tmp");
@@ -110,13 +123,12 @@ export async function scanFs(ctx: ScanContext): Promise<FsCandidate[]> {
           for (const id of sessions?.names ?? []) {
             if (Date.now() > ctx.deadline) break;
             if (!UUID.test(id)) continue;
-            const known = ctx.sessions.get(id.toLowerCase());
-            const session: FsCandidate["session"] = known ? { state: known.live ? "live" : "ended", lastActiveMs: known.lastActiveMs } : { state: "missing", lastActiveMs: null };
-            out.push(await candidate("scratchpad", ctx.home, `.floq/tmp/${name}/${project}/${id}`, tmp.device, ctx.deadline, session));
+            const session = sessionOf(ctx.sessions, id, true);
+            out.push(await candidate("scratchpad", ctx.home, `.floq/tmp/${name}/${project}/${id}`, tmp.device, ctx.deadline, session, ctx.use));
           }
         }
       } else if (ctx.tmpEnabled && !name.startsWith(".")) {
-        out.push(await candidate("tmp", ctx.home, `.floq/tmp/${name}`, tmp.device, ctx.deadline));
+        out.push(await candidate("tmp", ctx.home, `.floq/tmp/${name}`, tmp.device, ctx.deadline, undefined, ctx.use));
       }
     }
   }
@@ -135,7 +147,7 @@ export async function scanFs(ctx: ScanContext): Promise<FsCandidate[]> {
             let tagged = false;
             try { tagged = (await readFile(join(ctx.home, rel, "CACHEDIR.TAG"), "utf8")).startsWith(CACHEDIR_SIGNATURE); } catch { /* unreadable */ }
             if (tagged) {
-              const c = await candidate("build", ctx.home, rel, roots!.device, Math.min(ctx.deadline, Date.now() + 2_000));
+              const c = await candidate("build", ctx.home, rel, roots!.device, Math.min(ctx.deadline, Date.now() + 2_000), undefined, ctx.use);
               c.cacheTag = true;
               c.newestMs = c.newestMs ?? null;
               c.topMs = await shallowNewest(join(ctx.home, rel));
@@ -150,6 +162,80 @@ export async function scanFs(ctx: ScanContext): Promise<FsCandidate[]> {
         }
       }
     }
+  }
+  if (ctx.historyEnabled) await scanHistory(ctx, out);
+  if (ctx.checkpointEnabled) await scanCheckpoints(ctx, out);
+  if (ctx.pkgcacheEnabled) out.push(...(await scanPackageCaches(ctx)));
+  return out;
+}
+
+const UUID_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Saved agent history: a Codex session's CODEX_HOME and Claude Code conversations (<id>.jsonl plus its <id>/ folder). Never a project's memory/ folder. */
+async function scanHistory(ctx: ScanContext, out: FsCandidate[]): Promise<void> {
+  const codex = await children(ctx.home, ".floq/codex");
+  for (const name of codex?.names ?? []) {
+    if (Date.now() > ctx.deadline) return;
+    if (UUID_NAME.test(name)) out.push(await candidate("history", ctx.home, `.floq/codex/${name}`, codex!.device, ctx.deadline, sessionOf(ctx.sessions, name), ctx.use));
+  }
+  const projects = await children(ctx.home, ".claude/projects");
+  for (const project of projects?.names ?? []) {
+    const dir = await children(ctx.home, `.claude/projects/${project}`);
+    for (const entry of dir?.names ?? []) {
+      if (Date.now() > ctx.deadline) return;
+      const id = entry.endsWith(".jsonl") ? entry.slice(0, -6) : entry;
+      if (!UUID_NAME.test(id)) continue;
+      out.push(await candidate("history", ctx.home, `.claude/projects/${project}/${entry}`, dir!.device, ctx.deadline, sessionOf(ctx.sessions, id), ctx.use));
+    }
+  }
+}
+
+/** Checkpoints: a whole folder when its session no longer exists, and superseded generation files (below the generation recorded in the meta file) of the others. */
+async function scanCheckpoints(ctx: ScanContext, out: FsCandidate[]): Promise<void> {
+  const root = await children(ctx.home, ".floq/checkpoints");
+  for (const id of root?.names ?? []) {
+    if (Date.now() > ctx.deadline) return;
+    if (!UUID_NAME.test(id)) continue;
+    const session = sessionOf(ctx.sessions, id);
+    const rel = `.floq/checkpoints/${id}`;
+    if (session.state === "missing") { out.push(await candidate("checkpoint", ctx.home, rel, root!.device, ctx.deadline, session, ctx.use)); continue; }
+    const dir = await children(ctx.home, rel);
+    const generation = new Map<string, number>();
+    for (const name of dir?.names ?? []) {
+      const m = /^([A-Za-z0-9_-]+)\.meta\.json$/.exec(name);
+      if (!m) continue;
+      try { const g = JSON.parse(await readFile(join(ctx.home, rel, name), "utf8"))?.generation; if (Number.isInteger(g) && g > 0) generation.set(m[1], g); } catch { /* unreadable meta: nothing is stale */ }
+    }
+    for (const name of dir?.names ?? []) {
+      const m = /^([A-Za-z0-9_-]+)(?:\.snapshot)?(?:\.g(\d+))?\.(?:jsonl|json)$/.exec(name);
+      if (!m) continue;
+      const current = generation.get(m[1]);
+      if (current === undefined || Number(m[2] ?? 0) >= current) continue;
+      const c = await candidate("checkpoint", ctx.home, `${rel}/${name}`, dir!.device, ctx.deadline, session, ctx.use);
+      c.staleGeneration = true;
+      out.push(c);
+    }
+  }
+}
+
+/** npm's cache, each npx install and pip's cache, sized with du (they hold far more files than a bounded walk may visit). */
+async function scanPackageCaches(ctx: ScanContext): Promise<PkgCacheCandidate[]> {
+  const rels: string[] = [];
+  const npm = await children(ctx.home, ".npm");
+  if (npm?.names.includes("_cacache")) rels.push(".npm/_cacache");
+  const npx = await children(ctx.home, ".npm/_npx");
+  for (const n of npx?.names ?? []) if (/^[A-Za-z0-9]+$/.test(n)) rels.push(`.npm/_npx/${n}`);
+  const cache = await children(ctx.home, ".cache");
+  if (cache?.names.includes("pip")) rels.push(".cache/pip");
+  const out: PkgCacheCandidate[] = [];
+  for (const rel of rels) {
+    if (Date.now() > ctx.deadline) break;
+    let st;
+    try { st = await lstat(join(ctx.home, rel)); } catch { continue; }
+    const held = ctx.use ? (ctx.use.packageToolRunning ? true : isHeld(ctx.use, ctx.home, rel)) : undefined;
+    const size = st.isDirectory() && !st.isSymbolicLink() ? await duBytes(join(ctx.home, rel), Math.max(1000, Math.min(20_000, ctx.deadline - Date.now()))) : { bytes: 0, partial: false };
+    const top = await shallowNewest(join(ctx.home, rel));
+    out.push({ category: "pkgcache", path: rel, isSymlink: st.isSymbolicLink(), isDirectory: st.isDirectory(), sameDevice: true, newestMs: top, hasLock: false, bytes: size.bytes, topMs: top, inUse: size.partial ? true : held });
   }
   return out;
 }

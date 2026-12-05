@@ -8,8 +8,8 @@
 
 export const DAY_MS = 24 * 3600 * 1000;
 
-export type Category = "worktree" | "branch" | "scratchpad" | "attachment" | "tmp" | "build";
-export const CATEGORIES: readonly Category[] = ["worktree", "branch", "scratchpad", "attachment", "tmp", "build"];
+export type Category = "worktree" | "branch" | "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache" | "orphan";
+export const CATEGORIES: readonly Category[] = ["worktree", "branch", "scratchpad", "attachment", "tmp", "build", "history", "checkpoint", "pkgcache", "orphan"];
 
 export interface StorageSenseConfig {
   /** Days of inactivity before an ended agent's clean, merged worktree is removed. */
@@ -24,11 +24,19 @@ export interface StorageSenseConfig {
   attachmentDays: number;
   /** Days before other stale entries directly under the persistent /tmp are removed. */
   tmpDays: number;
+  /** Days before the saved history of an agent session that is not running or sleeping is removed (Codex session folders, Claude Code transcripts). 0 = never. */
+  historyDays: number;
+  /** Days before superseded checkpoint generations, and checkpoints of sessions that no longer exist, are removed. The newest generation of an existing session is always kept. 0 = never. */
+  checkpointDays: number;
+  /** Size cap in MB for the package caches together (npm, npx, pip); they are emptied when over it and not in use. 0 = never. */
+  cacheMaxMB: number;
+  /** Days before a leftover folder in .floq/worktrees that git no longer knows is removed (never with commits that are not on a remote). 0 = never. */
+  orphanDays: number;
   /** Run an extra cleanup when the home's free space drops below this percentage (0 = never). */
   lowSpacePercent: number;
 }
 
-export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 14, lowSpacePercent: 15 };
+export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 3, historyDays: 60, checkpointDays: 30, cacheMaxMB: 2048, orphanDays: 14, lowSpacePercent: 15 };
 
 export type ReasonCode =
   | "eligible"
@@ -44,7 +52,11 @@ export type ReasonCode =
   | "walk_incomplete"
   | "lock_file"
   | "protected_path"
-  | "checked_out";
+  | "checked_out"
+  | "in_use"
+  | "under_cap"
+  | "unpushed"
+  | "unverifiable";
 
 export interface Decision<T = unknown> {
   category: Category;
@@ -88,9 +100,13 @@ export interface BranchCandidate {
 }
 
 export interface FsCandidate {
-  category: "scratchpad" | "attachment" | "tmp" | "build";
+  category: "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache";
   /** Home-relative path. */
   path: string;
+  /** true: a process holds this open or has it as its working directory (or, for a package cache, a package manager is running). false: checked, nobody does. undefined: not checked. Only a verified false lets a stale lock file stop protecting an old entry. */
+  inUse?: boolean;
+  /** Superseded checkpoint generation file (not the newest generation of its session). */
+  staleGeneration?: boolean;
   isSymlink: boolean;
   isDirectory: boolean;
   sameDevice: boolean;
@@ -102,7 +118,7 @@ export interface FsCandidate {
   topMs?: number;
   /** Build folders only: holds a valid CACHEDIR.TAG (the standard "safe to delete, can be regenerated" marker). */
   cacheTag?: boolean;
-  /** Scratchpads only: the owning session. */
+  /** Scratchpads, session history, checkpoints: the owning session (live = running, starting or sleeping). */
   session?: { state: "live" | "ended" | "missing"; lastActiveMs: number | null };
 }
 
@@ -114,6 +130,11 @@ const ALLOWED_FS: Record<FsCandidate["category"], RegExp> = {
   attachment: new RegExp(`^\\.floq/attachments/${UUID}$`, "i"),
   tmp: /^\.floq\/tmp\/(?!claude-\d+$)[^/.][^/]*$/,
   build: /^(\.floq\/projects|workspace)\/[^/]+(\/[^/.][^/]*){1,3}$/,
+  // A Codex session's private CODEX_HOME, or a Claude Code conversation (<id>.jsonl and its <id>/ folder). Never the project's memory/ folder.
+  history: new RegExp(`^(\\.floq/codex/${UUID}|\\.claude/projects/[^/]+/${UUID}(\\.jsonl)?)$`, "i"),
+  // A whole checkpoint folder, or one superseded generation file inside it (<id>.g<N>.jsonl / .json).
+  checkpoint: new RegExp(`^\\.floq/checkpoints/${UUID}(/[A-Za-z0-9_-]+(\\.snapshot)?(\\.g[1-9][0-9]*)?\\.(jsonl|json))?$`, "i"),
+  pkgcache: /^(\.npm\/_cacache|\.npm\/_npx\/[A-Za-z0-9]+|\.cache\/pip)$/,
 };
 const FLOQ_BRANCH = new RegExp(`^floq/(${UUID})$`, "i");
 const WORKTREE_PATH = new RegExp(`^\\.floq/worktrees/${UUID}$`, "i");
@@ -125,17 +146,19 @@ export function isAllowedFsPath(category: FsCandidate["category"], rel: string):
 }
 export function isFloqBranch(name: string): boolean { return FLOQ_BRANCH.test(name); }
 export function isManagedWorktreePath(rel: string): boolean { return WORKTREE_PATH.test(rel); }
+/** The leftover-worktree folders Storage Sense may judge: only directly under .floq/worktrees, named like the agent id. */
+export const isOrphanWorktreePath = isManagedWorktreePath;
 
 function days(ms: number): number { return Math.floor(ms / DAY_MS); }
-function keep<T extends Candidate>(item: T, label: string, reason: ReasonCode, detail: string, attention = false, bytes?: number): Decision<T> {
+function keep<T extends Candidate | OrphanCandidate>(item: T, label: string, reason: ReasonCode, detail: string, attention = false, bytes?: number): Decision<T> {
   return { category: item.category, label, action: "keep", reason, detail, attention, bytes, item };
 }
-function remove<T extends Candidate>(item: T, label: string, detail: string, bytes?: number): Decision<T> {
+function remove<T extends Candidate | OrphanCandidate>(item: T, label: string, detail: string, bytes?: number): Decision<T> {
   return { category: item.category, label, action: "remove", reason: "eligible", detail, attention: false, bytes, item };
 }
 
 function threshold(config: StorageSenseConfig, category: Category): number {
-  const value = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays }[category];
+  const value = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB > 0 ? 1 : 0, orphan: config.orphanDays }[category];
   return Number.isFinite(value) && value > 0 ? value * DAY_MS : 0;
 }
 
@@ -171,15 +194,87 @@ export function decideFs(c: FsCandidate, config: StorageSenseConfig, now: number
   if (!isAllowedFsPath(c.category, c.path)) return keep(c, c.path, "protected_path", "Outside the locations Storage Sense may clean", false, c.bytes);
   if (c.isSymlink) return keep(c, c.path, "symlink", "Symbolic links are never followed or removed");
   if (!c.sameDevice) return keep(c, c.path, "other_device", "On another filesystem", false, c.bytes);
-  if (c.session?.state === "live") return keep(c, c.path, "agent_live", "Its session is running or sleeping", false, c.bytes);
+  if (c.inUse) return keep(c, c.path, "in_use", "A running process is using it", false, c.bytes);
+  if (c.session?.state === "live" && !(c.category === "checkpoint" && c.staleGeneration)) return keep(c, c.path, "agent_live", "Its session is running or sleeping", false, c.bytes);
+  if (c.category === "checkpoint" && !c.staleGeneration && c.session?.state !== "missing") return keep(c, c.path, "agent_exists", "Its session still exists; only superseded generations are cleaned", false, c.bytes);
+  if (c.category === "pkgcache") return keep(c, c.path, "protected_path", "Package caches are judged together against the size cap", false, c.bytes);
   if (c.category === "build" && !c.cacheTag) return keep(c, c.path, "protected_path", "No CACHEDIR.TAG marker", false, c.bytes);
   // A scratchpad of an ended or deleted session too large to walk is still judged by when its session (or the folder) was last used;
   // a build folder is judged by its top-level times (the scanner reads them to depth 2), since it is regenerated anyway.
-  if (c.newestMs === null && !((c.category === "scratchpad" && c.session !== undefined) || c.category === "build")) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass", false, c.bytes);
-  if (c.hasLock) return keep(c, c.path, "lock_file", "Contains a lock or pid file", false, c.bytes);
-  const idleSince = Math.max(c.newestMs ?? c.topMs ?? now, c.session?.lastActiveMs ?? 0);
+  if (c.newestMs === null && !(((c.category === "scratchpad" || c.category === "history") && c.session !== undefined) || c.category === "build")) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass", false, c.bytes);
+  if (c.hasLock && c.inUse !== false) return keep(c, c.path, "lock_file", "Contains a lock or pid file", false, c.bytes);
+  const idleSince = Math.max(c.newestMs ?? c.topMs ?? now, c.staleGeneration ? 0 : c.session?.lastActiveMs ?? 0);
   if (now - idleSince < limit) return keep(c, c.path, "too_recent", `Used ${days(now - idleSince)} days ago (threshold ${days(limit)})`, false, c.bytes);
-  return remove(c, c.path, c.category === "build" ? "Build output (rebuilt on the next build)" : c.session ? "Scratch data of an ended session" : "Unused", c.bytes);
+  return remove(c, c.path, c.category === "build" ? "Build output (rebuilt on the next build)" : c.category === "history" ? (c.session?.state === "ended" ? "Saved history of an ended session" : "Saved history of a session that no longer exists") : c.category === "checkpoint" ? (c.staleGeneration ? "Superseded checkpoint generation (the newest is kept)" : "Checkpoint of a session that no longer exists") : c.session ? "Scratch data of an ended session" : "Unused", c.bytes);
+}
+
+/** Where one package cache stands against the shared cap. Pure: the executor removes only what is "remove". */
+export interface PkgCacheCandidate extends FsCandidate { category: "pkgcache" }
+
+/**
+ * Package caches (npm _cacache, npx _npx/*, pip) share one size cap. Under the cap nothing is touched. Over it, entries are removed
+ * oldest-first (npx entries before the npm cache, pip last) until the remainder fits; anything in use stays. Caches are rebuilt on demand.
+ */
+export function decidePkgCaches(items: PkgCacheCandidate[], config: StorageSenseConfig, now: number): Decision<FsCandidate>[] {
+  const cap = config.cacheMaxMB > 0 ? config.cacheMaxMB * 1024 * 1024 : 0;
+  if (!cap) return items.map((c) => keep(c, c.path, "disabled", "Package cache cleanup is off", false, c.bytes));
+  const total = items.reduce((s, c) => s + c.bytes, 0);
+  const out = new Map<FsCandidate, Decision<FsCandidate>>();
+  const bad = (c: PkgCacheCandidate): Decision<FsCandidate> | null => {
+    if (!isAllowedFsPath("pkgcache", c.path)) return keep(c, c.path, "protected_path", "Outside the locations Storage Sense may clean", false, c.bytes);
+    if (c.isSymlink) return keep(c, c.path, "symlink", "Symbolic links are never followed or removed");
+    if (!c.sameDevice) return keep(c, c.path, "other_device", "On another filesystem", false, c.bytes);
+    if (c.inUse) return keep(c, c.path, "in_use", "npm, npx or pip is running or holds files here", false, c.bytes);
+    if (c.inUse === undefined) return keep(c, c.path, "unknown_state", "Could not tell whether it is in use", false, c.bytes);
+    return null;
+  };
+  let left = total;
+  const order = [...items].sort((a, b) => rankPkg(a) - rankPkg(b) || (a.topMs ?? 0) - (b.topMs ?? 0));
+  for (const c of order) {
+    const blocked = bad(c);
+    if (blocked) { out.set(c, blocked); continue; }
+    if (left <= cap) { out.set(c, keep(c, c.path, "under_cap", `Package caches use ${formatBytes(total)}, under the ${formatBytes(cap)} cap`, false, c.bytes)); continue; }
+    left -= c.bytes;
+    out.set(c, remove(c, c.path, `Package caches use ${formatBytes(total)}, over the ${formatBytes(cap)} cap; rebuilt on demand`, c.bytes));
+  }
+  return items.map((c) => out.get(c)!);
+}
+const rankPkg = (c: FsCandidate): number => (c.path.startsWith(".npm/_npx/") ? 0 : c.path === ".npm/_cacache" ? 1 : 2);
+
+/** A leftover folder in .floq/worktrees that git no longer lists as a working tree. */
+export interface OrphanCandidate {
+  category: "orphan";
+  /** Home-relative path (.floq/worktrees/<id>). */
+  path: string;
+  isSymlink: boolean;
+  sameDevice: boolean;
+  /** Newest mtime inside, ignoring dependency and build folders; null when the walk was cut short. */
+  newestMs: number | null;
+  bytes: number;
+  /** A workspace row or a live session still points at it. */
+  referenced: boolean;
+  /** Null when no project has a floq/<id> branch (nothing to verify against). */
+  branch: { tip: string; /** Commits on the branch that no remote-tracking ref contains. null: unknown. */ unpushed: number | null } | null;
+  /** The folder holds files that differ from the branch tip (or are not in it): uncommitted work. null: could not compare. */
+  differsFromTip: boolean | null;
+}
+
+export function decideOrphan(c: OrphanCandidate, config: StorageSenseConfig, now: number): Decision<OrphanCandidate> {
+  const limit = threshold(config, "orphan");
+  const bytes = c.bytes;
+  if (!limit) return keep(c, c.path, "disabled", "Orphaned worktree cleanup is off", false, bytes);
+  if (!isOrphanWorktreePath(c.path)) return keep(c, c.path, "protected_path", "Not a Floq-created worktree folder", false, bytes);
+  if (c.isSymlink) return keep(c, c.path, "symlink", "Symbolic links are never followed or removed");
+  if (!c.sameDevice) return keep(c, c.path, "other_device", "On another filesystem", false, bytes);
+  if (c.referenced) return keep(c, c.path, "agent_exists", "A workspace or agent still uses this folder", false, bytes);
+  if (c.newestMs === null) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass", false, bytes);
+  if (now - c.newestMs < limit) return keep(c, c.path, "too_recent", `Changed ${days(now - c.newestMs)} days ago (threshold ${days(limit)})`, false, bytes);
+  if (!c.branch) return keep(c, c.path, "unverifiable", "No floq/<id> branch to check its work against; kept", false, bytes);
+  if (c.branch.unpushed === null) return keep(c, c.path, "unknown_state", "Could not check the branch against the remotes", true, bytes);
+  if (c.branch.unpushed > 0) return keep(c, c.path, "unpushed", `Has unsaved work: ${c.branch.unpushed} commit(s) on its floq branch are not on any remote`, true, bytes);
+  if (c.differsFromTip === null) return keep(c, c.path, "unknown_state", "Could not compare the files with its branch", true, bytes);
+  if (c.differsFromTip) return keep(c, c.path, "unsaved_work", "Has unsaved work: files that are not committed on its branch", true, bytes);
+  return remove(c, c.path, "Not a working tree any more; every commit is on a remote and the files match the branch", bytes);
 }
 
 export function decide(c: Candidate, config: StorageSenseConfig, now: number): Decision {
