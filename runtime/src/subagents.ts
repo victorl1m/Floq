@@ -266,9 +266,17 @@ export interface SubagentView {
   role: string;
   provider: string;
   model: string;
+  /** Set only when the provider runs another model than the requested one. */
+  actualModel?: string;
+  modelWarning?: string;
   state: string;
   depth: number;
   parentId: string | null;
+}
+
+function actualOf(manager: Partial<Pick<SessionManager, "actualModelOf">>, id: string): { actualModel?: string; modelWarning?: string } {
+  const seen = manager.actualModelOf?.(id);
+  return seen?.mismatch ? { actualModel: seen.actual, ...(seen.warning ? { modelWarning: seen.warning } : {}) } : {};
 }
 
 export class SubagentService {
@@ -281,7 +289,7 @@ export class SubagentService {
   constructor(
     private readonly pool: pg.Pool,
     private readonly orchestrator: Orchestrator,
-    private readonly manager: Pick<SessionManager, "remove">,
+    private readonly manager: Pick<SessionManager, "remove"> & Partial<Pick<SessionManager, "actualModelOf">>,
     private readonly settings: Pick<SettingsStore, "get">,
     readonly limits: SubagentLimits = limitsFromEnv(),
   ) {}
@@ -389,7 +397,7 @@ export class SubagentService {
     const byId = new Map(rows.map((r) => [r.id, r]));
     const subagents = descendantsOf(rows, sessionId).map((id) => {
       const r = byId.get(id)!;
-      return { id: r.id, name: r.title, role: r.role ?? GENERALIST_ID, provider: r.provider, model: r.model ?? "default", state: r.state, depth: depthOf(rows, id), parentId: r.parent_session_id };
+      return { id: r.id, name: r.title, role: r.role ?? GENERALIST_ID, provider: r.provider, model: r.model ?? "default", ...actualOf(this.manager, id), state: r.state, depth: depthOf(rows, id), parentId: r.parent_session_id };
     });
     const depth = depthOf(rows, sessionId);
     const direct = awakeChildren(rows, sessionId);

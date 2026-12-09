@@ -77,16 +77,18 @@ const OPENCODE_MODELS: ModelEntry[] = [
   { id: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" },
   { id: "anthropic/claude-sonnet-5-5", label: "Claude Sonnet 5.5" },
   { id: "openai/gpt-6.1-sol", label: "GPT-6.1 Sol" },
-  { id: "google/gemini-4-argon", label: "Gemini 4 Argon" },
+  { id: "google/gemini-4-hydrogen", label: "Gemini 4 Hydrogen" },
+  { id: "google/gemini-4-carbon", label: "Gemini 4 Carbon" },
+  { id: "google/gemini-4-neon", label: "Gemini 4 Neon" },
   { id: "openrouter/anthropic/claude-sonnet-5.5", label: "Claude Sonnet 5.5 (OpenRouter)" },
   { id: "opencode/big-pickle", label: "Big Pickle (free)" },
 ];
-// Antigravity --model takes the CLI's own label/id (gemini API-key auth).
+// Antigravity --model takes an id printed by `agy models` (gemini API-key auth); labels equal the CLI's, they are matched against its log.
+// This is only the fallback when `agy models` cannot be run: the runtime lists the real catalog and rejects unknown ids.
 const ANTIGRAVITY_MODELS: ModelEntry[] = [
-  { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen" },
-  { id: "gemini-4-argon", label: "Gemini 4 Argon" },
-  { id: "gemini-4-carbon", label: "Gemini 4 Carbon" },
-  { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash" },
+  { id: "gemini-4-hydrogen-xhigh", label: "Gemini 4 Hydrogen (XHigh)" },
+  { id: "gemini-4-carbon-high", label: "Gemini 4 Carbon (High)" },
+  { id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" },
 ];
 
 export interface ProviderBinConfig {
@@ -146,6 +148,9 @@ export interface Config {
   models: { claude: ModelEntry[]; codex: ModelEntry[]; opencode: ModelEntry[]; antigravity: ModelEntry[] };
   /** A non-empty operator-supplied catalog intentionally replaces runtime discovery. */
   codexModelsOverridden: boolean;
+  /** FLOQ_OPENCODE_MODELS / FLOQ_ANTIGRAVITY_MODELS set: the configured list replaces asking the CLI. */
+  opencodeModelsOverridden: boolean;
+  antigravityModelsOverridden: boolean;
   /** OAuth endpoints and public client ids used to refresh subscription logins (extracted from the installed CLIs). */
   oauth: Record<"claude" | "codex", { tokenUrl: string; clientId: string }>;
   /**
@@ -294,6 +299,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       antigravity: parseModels(env.FLOQ_ANTIGRAVITY_MODELS, ANTIGRAVITY_MODELS),
     },
     codexModelsOverridden: Boolean(env.FLOQ_CODEX_MODELS?.trim()),
+    opencodeModelsOverridden: Boolean(env.FLOQ_OPENCODE_MODELS?.trim()),
+    antigravityModelsOverridden: Boolean(env.FLOQ_ANTIGRAVITY_MODELS?.trim()),
     gitCoauthor: env.FLOQ_GIT_COAUTHOR === undefined ? "floqless <floq@flowless.app>" : env.FLOQ_GIT_COAUTHOR.trim(),
     oauth: {
       claude: {

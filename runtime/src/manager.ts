@@ -22,6 +22,7 @@ import { DisplayAllocator, displayEnv } from "./display.js";
 import { artifactsGuidance, artifactsRel, ensureArtifactsDir } from "./artifacts.js";
 import { buildSessionEnv, detectVersion, forcedSessionEnv, withUserBin, mkcertEnv, getProviderDefinition, resolveModel } from "./providers.js";
 import { CodexModelCatalog, fetchCodexModelList } from "./codexModels.js";
+import { CliModelCatalog, invalidModelMessage, judgeModel, modelAction, modelWarning, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel, runCli, type ModelVerdict } from "./modelCatalog.js";
 import { Session } from "./session.js";
 import { CheckpointScheduler, checkpointTranscript, sweepCheckpoints, findCodexRolloutPath, readCheckpointText, restoreFromCheckpoint as restoreCheckpointFile } from "./checkpoints.js";
 import { buildResumeSummary } from "./resumeSummary.js";
@@ -400,6 +401,11 @@ export class SessionManager {
   private readonly checkpointStamps = new Map<string, string>();
   private readonly checkpoints = new CheckpointScheduler((id) => this.runCheckpoint(id), { onError: (id, error) => log.warn("checkpoint.failed", { sessionId: id, error: error instanceof Error ? error.message : String(error) }) });
   private readonly codexModelCatalog: CodexModelCatalog;
+  private readonly opencodeCatalog: CliModelCatalog;
+  private readonly agyCatalog: CliModelCatalog;
+  /** What opencode / antigravity actually run, from the provider's own record, per live session (not persisted: re-detected after a restart). */
+  private readonly actualModels = new Map<string, { requested: string; actual: string; mismatch: boolean; warning: string | null }>();
+  private readonly modelWatchers = new Map<string, NodeJS.Timeout>();
   private readonly specKitTasks = new Map<string, Promise<void>>();
   private readonly capacityReservations = new CapacityReservations();
   private readonly lifecycle = new ClosingGate();
@@ -437,6 +443,9 @@ export class SessionManager {
     private readonly vault: Vault,
   ) {
     this.codexModelCatalog = new CodexModelCatalog((userId) => this.discoverCodexModels(userId), config.models.codex);
+    const cliEnv = (extra: Record<string, string>): NodeJS.ProcessEnv => ({ PATH: process.env.PATH, HOME: process.env.HOME, ...extra });
+    this.opencodeCatalog = new CliModelCatalog(() => runCli(config.providers.opencode, ["models"], cliEnv({ OPENCODE_DISABLE_AUTOUPDATE: "1" })), parseOpencodeModels, config.models.opencode);
+    this.agyCatalog = new CliModelCatalog(() => runCli(config.providers.antigravity, ["models"], cliEnv({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" })), parseAgyModels, config.models.antigravity);
     this.reaper = setInterval(() => void this.reap(), REAP_INTERVAL_MS);
     this.reaper.unref();
     const first = setTimeout(() => void this.sweepCheckpointsOnce(), CHECKPOINT_SWEEP_FIRST_MS);
@@ -510,6 +519,84 @@ export class SessionManager {
   async codexModels(userId: string): Promise<ModelEntry[]> {
     if (this.config.codexModelsOverridden) return this.config.models.codex;
     return this.codexModelCatalog.get(userId);
+  }
+
+  /** opencode / antigravity: the CLI's own catalog (cached), the configured list when the CLI cannot be run or the operator pinned one. */
+  async cliModels(provider: "opencode" | "antigravity"): Promise<ModelEntry[]> {
+    if (provider === "opencode") return this.config.opencodeModelsOverridden ? this.config.models.opencode : this.opencodeCatalog.get();
+    return this.config.antigravityModelsOverridden ? this.config.models.antigravity : this.agyCatalog.get();
+  }
+
+  /** The model list a requested id is validated against (shell has none). */
+  private async providerModelList(userId: string, provider: ProviderId): Promise<ModelEntry[]> {
+    if (provider === "shell") return [];
+    if (provider === "codex") return this.codexModels(userId);
+    if (provider === "opencode" || provider === "antigravity") return this.cliModels(provider);
+    return this.config.models[provider];
+  }
+
+  /** Requested vs. actually running model for a live opencode / antigravity session; null until the provider recorded one. */
+  actualModelOf(id: string): { requested: string; actual: string; mismatch: boolean; warning: string | null } | null {
+    return this.actualModels.get(id) ?? null;
+  }
+
+  private stopModelWatch(id: string): void {
+    const timer = this.modelWatchers.get(id);
+    if (timer) clearInterval(timer);
+    this.modelWatchers.delete(id);
+  }
+
+  /** Verdict from the provider's own record (opencode.db message rows / agy log), or null while there is none. */
+  private async detectModel(row: { id: string; user_id: string; provider: string }, requested: string, handle: ShardHandle, startedAt: number): Promise<ModelVerdict | null> {
+    if (row.provider === "opencode") {
+      const actual = await readOpencodeModel(this.shards.driver.hostPath(handle, opencodeHomeRel(row.id) + "/opencode.db"));
+      return judgeModel("opencode", requested, actual, []);
+    }
+    const dir = this.shards.driver.hostPath(handle, ".gemini/antigravity-cli/log");
+    let text = "";
+    try {
+      const files = readdirSync(dir).map((name) => ({ name, mtime: statSync(join(dir, name)).mtimeMs })).filter((f) => f.mtime >= startedAt - 5_000).sort((a, b) => a.mtime - b.mtime).slice(-4);
+      for (const f of files) text += readFileSync(join(dir, f.name), "utf8") + "\n";
+    } catch { return null; }
+    return judgeModel("antigravity", requested, parseAgyLog(text, requested), await this.cliModels("antigravity"));
+  }
+
+  /**
+   * A provider may swap an unavailable model for another and keep running. Read what it records, show it next to the requested
+   * model, warn, and with --fallback pause stop the session instead of letting it work on a model nobody asked for.
+   */
+  private watchActualModel(row: { id: string; user_id: string; provider: string; model: string | null; title?: string | null }, handle: ShardHandle): void {
+    this.stopModelWatch(row.id);
+    const requested = row.model;
+    if (!requested || (row.provider !== "opencode" && row.provider !== "antigravity")) return;
+    const startedAt = Date.now();
+    let busy = false;
+    const tick = async (): Promise<void> => {
+      if (busy) return;
+      if (!this.live.has(row.id)) return this.stopModelWatch(row.id);
+      busy = true;
+      try {
+        const verdict = await this.detectModel(row, requested, handle, startedAt);
+        if (!verdict) return;
+        const known = this.actualModels.get(row.id);
+        const warning = verdict.mismatch ? modelWarning(requested, verdict) : null;
+        this.actualModels.set(row.id, { requested, actual: verdict.actual, mismatch: verdict.mismatch, warning });
+        if (!verdict.mismatch || known?.actual === verdict.actual && known.mismatch) return;
+        log.warn("session.model_mismatch", { sessionId: row.id, provider: row.provider, requested, actual: verdict.actual });
+        const override = (await this.pool.query("SELECT fallback_override FROM agent_sessions WHERE id = $1", [row.id])).rows[0]?.fallback_override as { mode?: string } | null | undefined;
+        const pause = modelAction(verdict, override?.mode) === "pause";
+        this.notifyUser(row.user_id, { sessionId: row.id, projectId: null, title: row.title ?? "Agent", body: warning + (pause ? "; the session was paused (--fallback pause)." : ".") });
+        if (pause) {
+          this.stopModelWatch(row.id);
+          await this.sleepSession(row.id, "model-unavailable", { resumeOnBoot: false }).catch(() => undefined);
+        }
+      } catch (error) {
+        log.warn("session.model_watch_failed", { sessionId: row.id, error: error instanceof Error ? error.message.slice(0, 160) : "unknown" });
+      } finally { busy = false; }
+    };
+    const timer = setInterval(() => void tick(), 3_000);
+    timer.unref();
+    this.modelWatchers.set(row.id, timer);
   }
 
   invalidateCodexModels(userId: string): void {
@@ -1940,6 +2027,7 @@ export class SessionManager {
     if (row.provider === "codex" && !providerId) this.pollCodexId(row.id, handle);
     if (cliProbe) this.pollCodexId(row.id, handle);
     if (row.provider === "antigravity") this.trackAgySwarm(row, handle, providerId);
+    if (row.provider === "opencode" || row.provider === "antigravity") this.watchActualModel(row, handle);
     return session;
   }
 
@@ -2289,6 +2377,7 @@ export class SessionManager {
     if (current && current !== session) return;
     if (!current && !this.intentionalSleep.has(session.id)) return;
     this.stopCodexPoll(session.id);
+    this.stopModelWatch(session.id);
     this.vault.revokeSession(session.id);
     this.agyMirror?.stop(session.id);
     if (this.intentionalSleep.delete(session.id)) {
@@ -2328,18 +2417,18 @@ export class SessionManager {
     await this.assertProviderConnected(userId, input.provider);
     let homeShell = false;
     try { homeShell = wantsHomeShell(input); } catch (error) { throw badRequest(error instanceof Error ? error.message : "invalid home", "invalid_home"); }
-    const codexModels = input.provider === "codex" && typeof input.model === "string" && input.model
-      ? await this.codexModels(userId)
+    // Every provider is validated against its real catalog (Codex / opencode / antigravity ask the CLI); an unknown id fails the recruit.
+    const catalogModels = input.provider !== "shell" && typeof input.model === "string" && input.model
+      ? await this.providerModelList(userId, input.provider)
       : undefined;
     const requestedRole = parseRoleId(input.role);
     // model "auto" = let the role's capability hint choose from the configured list (CLI default when nothing fits).
     const requestedModel = input.model === "auto"
-      ? (requestedRole ? pickModelForCapability(requestedRole.capability, codexModels ?? (input.provider === "shell" ? [] : this.config.models[input.provider])) : null)
+      ? (requestedRole ? pickModelForCapability(requestedRole.capability, catalogModels ?? (input.provider === "shell" ? [] : await this.providerModelList(userId, input.provider))) : null)
       : input.model;
-    const model = resolveModel(this.config, input.provider, requestedModel, codexModels);
+    const model = resolveModel(this.config, input.provider, requestedModel, catalogModels ?? (requestedModel && requestedModel !== "default" && input.provider !== "shell" ? await this.providerModelList(userId, input.provider) : undefined));
     if (model === "invalid") {
-      const available = input.provider === "shell" ? "" : (codexModels ?? this.config.models[input.provider]).map((entry) => entry.id).join(", ");
-      throw badRequest("model is not available for this provider; configured model ids: default" + (available ? ", " + available : ""), "invalid_model");
+      throw badRequest(invalidModelMessage(input.provider, requestedModel, input.provider === "shell" ? [] : await this.providerModelList(userId, input.provider)), "invalid_model");
     }
     let prompt: string | undefined;
     if (input.prompt !== undefined) {

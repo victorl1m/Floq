@@ -39,6 +39,9 @@ export interface AgentView {
   provider: ProviderId;
   /** Model selected when this Floq session was configured; null means CLI default. */
   model: string | null;
+  /** Set only when the provider's own record shows another model than the requested one (opencode.db / agy log). */
+  actualModel?: string;
+  modelWarning?: string;
   state: string;
   lead: boolean;
   linked: boolean;
@@ -65,6 +68,8 @@ export async function selectableAgentModels(
   discoverCodexModels: (userId: string) => Promise<ModelEntry[]>,
   userId: string,
   provider?: "claude" | "codex" | "opencode" | "antigravity",
+  /** The provider CLI's own catalog (opencode / antigravity); absent = the configured list. */
+  discoverCli?: (id: "opencode" | "antigravity") => Promise<ModelEntry[]>,
 ): Promise<Record<string, Array<ModelEntry & { default?: boolean }>>> {
   const result: Record<string, Array<ModelEntry & { default?: boolean }>> = {};
   if (!provider || provider === "claude") result.claude = [{ id: "default", label: "Default", default: true }, ...config.models.claude];
@@ -73,7 +78,7 @@ export async function selectableAgentModels(
     result.codex = [{ id: "default", label: "Default", default: true }, ...codex];
   }
   for (const id of ["opencode", "antigravity"] as const) {
-    if (!provider || provider === id) result[id] = [{ id: "default", label: "Default", default: true }, ...config.models[id]];
+    if (!provider || provider === id) result[id] = [{ id: "default", label: "Default", default: true }, ...(discoverCli ? await discoverCli(id) : config.models[id])];
   }
   return result;
 }
@@ -410,6 +415,7 @@ export class Orchestrator {
       name: r.title,
       provider: r.provider,
       model: r.model,
+      ...this.actualFields(r.id),
       state: r.state,
       lead: r.lead,
       linked: r.id !== me.id,
@@ -418,6 +424,12 @@ export class Orchestrator {
       project: { id: r.project_id, name: this.projectName(r), same },
       ...(options.detail ? await this.monitorFields(userId, me.id, r, options.pending) : {}),
     })));
+  }
+
+  /** What opencode / antigravity actually run, only when it differs from the requested model. */
+  private actualFields(id: string): { actualModel?: string; modelWarning?: string } {
+    const seen = this.manager.actualModelOf?.(id);
+    return seen?.mismatch ? { actualModel: seen.actual, ...(seen.warning ? { modelWarning: seen.warning } : {}) } : {};
   }
 
   private async monitorFields(userId: string, callerId: string, r: { id: string; state: string; parent_session_id?: string | null }, pending?: PendingCounts) {

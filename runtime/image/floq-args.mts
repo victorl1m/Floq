@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 export type NamedArgs = Record<string, string | boolean>;
 export interface ScopeResult { scope?: "global" | "project"; projectId?: string; dryRun?: boolean }
-export interface AgentEntry { project?: { id: string | null; name: string; same: boolean }; role?: string | null; self?: boolean; name: string; id: string; provider: string; model?: string | null; state: string; lead?: boolean; parentId?: string | null; status?: string; startedAt?: number | null; lastActivityAt?: number | null; lastLine?: string | null; pendingApprovals?: number; pendingDecisions?: number }
+export interface AgentEntry { project?: { id: string | null; name: string; same: boolean }; role?: string | null; self?: boolean; name: string; id: string; provider: string; model?: string | null; actualModel?: string; modelWarning?: string; state: string; lead?: boolean; parentId?: string | null; status?: string; startedAt?: number | null; lastActivityAt?: number | null; lastLine?: string | null; pendingApprovals?: number; pendingDecisions?: number }
 export interface ModelEntry { id: string; label: string }
 export interface McpReview { name: string; type: "stdio" | "http"; summary: string; secrets?: { target: string; secret: string }[]; plaintext?: string[] }
 export interface McpServer { provider: string; name: string; transport: string; command?: string; urlHost?: string; usesSecrets?: boolean; secretNames?: string[]; protected?: boolean; source?: string }
@@ -33,21 +33,21 @@ export function parseArgs(args: string[]): { positional: string[]; named: NamedA
 
 export function formatAgentListEntry(agent: AgentEntry) {
   const where = agent.project ? "  project " + JSON.stringify(agent.project.name) + (agent.project.same ? " (this project)" : "") : "";
-  return (agent.self ? "* " : "  ") + agent.name + "  " + agent.id + where + "  [" + agent.provider + ", configured model: " + (agent.model ?? "default") + ", " + agent.state + (agent.role ? ", role " + agent.role : "") + (agent.lead ? ", lead" : "") + "]";
+  return (agent.self ? "* " : "  ") + agent.name + "  " + agent.id + where + "  [" + agent.provider + ", configured model: " + (agent.model ?? "default") + (agent.actualModel ? ", ACTUAL MODEL: " + agent.actualModel : "") + ", " + agent.state + (agent.role ? ", role " + agent.role : "") + (agent.lead ? ", lead" : "") + "]";
 }
 
 export function formatRecruitment(agent: Pick<AgentEntry, "name" | "id" | "provider" | "model"> & { skills?: string[] }) {
   return "recruited " + agent.name + " " + agent.id + " (" + agent.provider + ", configured model: " + (agent.model ?? "default") + (agent.skills?.length ? ", skills: " + agent.skills.join(", ") : "") + ")";
 }
 
-export interface SubagentEntry { id: string; name: string; role: string; provider: string; model: string; state: string; depth: number; parentId?: string | null }
+export interface SubagentEntry { id: string; name: string; role: string; provider: string; model: string; actualModel?: string; modelWarning?: string; state: string; depth: number; parentId?: string | null }
 
 export function formatSubagentRecruit(r: { id: string; name: string; role: string; provider: string; model: string; depth: number; wired?: boolean; skills?: string[] }) {
   return "recruited subagent " + r.name + " " + r.id + " (role " + r.role + ", " + r.provider + ", model " + r.model + ", depth " + r.depth + (r.skills?.length ? ", skills " + r.skills.join(", ") : "") + (r.wired === false ? ", not wired" : ", wired to you") + "). Read its report with: floq subagent result " + r.id;
 }
 
 export function formatSubagentLine(s: SubagentEntry) {
-  return "  ".repeat(Math.max(0, s.depth - 1)) + s.name + "  " + s.id + "  [" + s.role + ", " + s.provider + ", " + s.state + ", depth " + s.depth + "]";
+  return "  ".repeat(Math.max(0, s.depth - 1)) + s.name + "  " + s.id + "  [" + s.role + ", " + s.provider + ", " + s.state + ", depth " + s.depth + (s.actualModel ? ", model " + s.model + " but running " + s.actualModel + " - WARNING" : "") + "]";
 }
 
 export interface RoleEntry { id: string; label: string; summary: string; capability: string; readOnly: boolean }
@@ -403,7 +403,7 @@ export function renderTop(agents: AgentEntry[], opts: TopOptions): string[] {
         (a.self ? "* " : "") + "  ".repeat(depth) + (depth ? "\u2514 " : "") + a.name,
         a.project?.name ?? "-",
         a.role ?? "-",
-        a.provider + "/" + (a.model ?? "default"),
+        a.provider + "/" + (a.model ?? "default") + (a.actualModel ? " (runs " + a.actualModel + "!)" : ""),
         state === "working" ? "up " + up : state === "stopped" ? "-" : "idle " + idle,
         (pend ? "[" + pend + " pending] " : "") + (a.lastLine ?? ""),
       ],
