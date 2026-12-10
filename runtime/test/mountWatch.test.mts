@@ -94,6 +94,7 @@ test("ShardService: timer detects a dead mount, remounts, fires the recovery hoo
     const config = { encryptionKey, skelDir: join(temp, "no-skel"), preinstallSkills: false };
     const service = new ShardService(pool as never, config as never, driver as never);
     service.probeMs = 20;
+    service.hungGraceMs = 0;
     let recovered = 0;
     service.onMountRecovered = () => { recovered++; };
 
@@ -134,7 +135,7 @@ test("gocryptfs starts with a very low oom score unless disabled", () => {
 test("watchdog marks a probe that never settles as hung after the timeout and never stacks probes", async () => {
   let probes = 0;
   const reasons: string[] = [];
-  const dog = new MountWatchdog(() => { probes++; return new Promise<boolean>(() => undefined); }, (reason) => { reasons.push(reason); }, 10_000, 40);
+  const dog = new MountWatchdog(() => { probes++; return new Promise<boolean>(() => undefined); }, (reason) => { reasons.push(reason); }, 10_000, 40, 0);
   dog.start();
   const t0 = Date.now();
   const first = dog.tick();
@@ -179,6 +180,7 @@ test("ShardService: a hung mount is abandoned (never probed synchronously), remo
     const config = { encryptionKey, skelDir: join(temp, "no-skel"), preinstallSkills: false };
     const service = new ShardService(pool as never, config as never, driver as never);
     service.probeMs = 20;
+    service.hungGraceMs = 0;
     let recovered = 0;
     service.onMountRecovered = () => { recovered++; };
     await service.wake("u1");
@@ -194,4 +196,23 @@ test("ShardService: a hung mount is abandoned (never probed synchronously), remo
   } finally {
     rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test("a slow mount is not remounted: 'hung' must last the whole grace period, and any answer resets it", async () => {
+  let clock = 0;
+  const results: Array<"alive" | "hung" | "dead"> = [];
+  const reasons: string[] = [];
+  const dog = new MountWatchdog(() => results.shift() ?? "alive", (reason) => { reasons.push(reason); }, 10_000, 1_000, 90_000, () => clock);
+  dog.start();
+  results.push("hung"); await dog.tick(); clock += 5_000;           // slow, under grace
+  results.push("hung"); await dog.tick(); clock += 5_000;
+  assert.deepEqual(reasons, [], "a few slow probes never remount");
+  results.push("alive"); await dog.tick(); clock += 5_000;          // answered: resets
+  for (let i = 0; i < 18; i++) { results.push("hung"); await dog.tick(); clock += 5_000; } // 85 s of hung since reset
+  assert.deepEqual(reasons, [], "still inside the grace period");
+  results.push("hung"); await dog.tick();                           // 90 s unanswered
+  assert.deepEqual(reasons, ["hung"]);
+  results.push("dead"); await dog.tick();                           // dead acts at once
+  assert.deepEqual(reasons, ["hung", "dead"]);
+  dog.stop();
 });

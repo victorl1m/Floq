@@ -7,6 +7,17 @@ export const MOUNT_PROBE_TIMEOUT_MS = 4_000;
 /** Kill timer of the driver's probe child process. */
 export const MOUNT_CHILD_PROBE_MS = 3_000;
 export type MountProbeResult = boolean | "alive" | "dead" | "hung";
+/**
+ * A probe that times out ("hung") is NOT proof of a dead mount: under heavy I/O (near-full disk, big deletions, Docker
+ * prunes, deep scans) a healthy gocryptfs can take seconds to answer one readdir. Abandoning and remounting it then restarts
+ * every agent of the user for nothing. So "hung" must persist this long, with no probe answering in between, before the
+ * mount is treated as dead. "dead" (ENOTCONN/EIO: the daemon is gone) still acts at once.
+ * FLOQ_MOUNT_HUNG_GRACE_MS overrides (minimum 10 s).
+ */
+export const MOUNT_HUNG_GRACE_MS = (() => {
+  const n = Number.parseInt(process.env.FLOQ_MOUNT_HUNG_GRACE_MS ?? "", 10);
+  return Number.isFinite(n) ? Math.max(10_000, n) : 90_000;
+})();
 /** At most this many automatic session restarts caused by a dead mount, per user, per MOUNT_STORM_WINDOW_MS. */
 export const MOUNT_STORM_MAX = 3;
 export const MOUNT_STORM_WINDOW_MS = 60 * 60_000;
@@ -26,7 +37,12 @@ export class MountWatchdog {
     private readonly onDead: (reason: "dead" | "hung") => void | Promise<void>,
     private readonly intervalMs: number = MOUNT_PROBE_MS,
     private readonly timeoutMs: number = MOUNT_PROBE_TIMEOUT_MS,
+    private readonly hungGraceMs: number = MOUNT_HUNG_GRACE_MS,
+    private readonly now: () => number = Date.now,
   ) {}
+
+  /** When the current run of unanswered probes started (null while the mount answers). */
+  private hungSince: number | null = null;
 
   get running(): boolean { return !this.stopped; }
 
@@ -64,9 +80,22 @@ export class MountWatchdog {
       let result: MountProbeResult = "alive";
       try { result = await this.withTimeout(); }
       catch (error) { log.warn("shard.probe_failed", { error: error instanceof Error ? error.message.slice(0, 160) : String(error) }); }
-      const reason = result === "hung" ? "hung" : result === false || result === "dead" ? "dead" : null;
+      let reason: "dead" | "hung" | null = result === "hung" ? "hung" : result === false || result === "dead" ? "dead" : null;
+      if (reason === "hung") {
+        const t = this.now();
+        if (this.hungSince === null) this.hungSince = t;
+        const slowFor = t - this.hungSince;
+        if (slowFor < this.hungGraceMs) {
+          log.warn("shard.mount_slow", { timeoutMs: this.timeoutMs, slowForMs: slowFor, graceMs: this.hungGraceMs });
+          reason = null;
+        }
+      } else {
+        if (this.hungSince !== null) log.info("shard.mount_responsive_again", { slowForMs: this.now() - this.hungSince });
+        this.hungSince = null;
+      }
       if (reason && !this.stopped) {
-        if (reason === "hung") log.error("shard.mount_hung", { timeoutMs: this.timeoutMs });
+        this.hungSince = null;
+        if (reason === "hung") log.error("shard.mount_hung", { timeoutMs: this.timeoutMs, graceMs: this.hungGraceMs });
         try { await this.onDead(reason); }
         catch (error) { log.error("shard.mount_recovery_failed", { error: error instanceof Error ? error.message.slice(0, 160) : String(error) }); }
       }

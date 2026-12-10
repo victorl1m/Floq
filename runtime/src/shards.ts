@@ -41,6 +41,8 @@ export class ShardService {
   private readonly forcedDead = new Set<string>();
   /** Liveness probe interval; tests shorten it. */
   probeMs?: number;
+  /** How long a mount must stay unresponsive before it counts as hung (tests shorten it; default MOUNT_HUNG_GRACE_MS). */
+  hungGraceMs?: number;
 
   constructor(
     private readonly pool: pg.Pool,
@@ -92,6 +94,8 @@ export class ShardService {
         await this.wake(userId);
       },
       this.probeMs,
+      undefined,
+      this.hungGraceMs,
     );
     this.watchdogs.set(userId, dog);
     dog.start();
