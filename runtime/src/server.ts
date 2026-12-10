@@ -664,7 +664,7 @@ export function createRuntimeServer({ config, setupToken: setupTokenDep, manager
           const requested = body.provider;
           if (requested !== undefined && requested !== "claude" && requested !== "codex" && requested !== "opencode" && requested !== "antigravity") throw badRequest("provider must be claude, codex, opencode or antigravity");
           return send(res, 200, {
-            models: await selectableAgentModels(config, (id) => manager.codexModels(id), userId, requested, (id) => manager.cliModels(id)),
+            models: await selectableAgentModels(config, (id) => manager.codexModels(id), userId, requested, (id) => manager.cliModels(userId, id)),
           });
         }
         case "agents/roles":
@@ -1050,7 +1050,7 @@ export function createRuntimeServer({ config, setupToken: setupTokenDep, manager
       }
       for (const id of ["opencode", "antigravity"] as const) {
         const entry = providers.find((provider) => provider.id === id);
-        if (entry) entry.models = [{ id: "default", label: "Default", description: "Uses the CLI's default model", default: true }, ...(await manager.cliModels(id))];
+        if (entry) entry.models = [{ id: "default", label: "Default", description: "Uses the CLI's default model", default: true }, ...(await manager.cliModels(userId, id))];
       }
       // Antigravity authenticates with a Google login (token file agy keeps in the home) or GEMINI_API_KEY from the vault: tell the UI.
       const antigravity = providers.find((provider) => provider.id === "antigravity");

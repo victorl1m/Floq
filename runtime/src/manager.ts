@@ -22,7 +22,7 @@ import { DisplayAllocator, displayEnv } from "./display.js";
 import { artifactsGuidance, artifactsRel, ensureArtifactsDir } from "./artifacts.js";
 import { buildSessionEnv, detectVersion, forcedSessionEnv, withUserBin, mkcertEnv, getProviderDefinition, resolveModel } from "./providers.js";
 import { CodexModelCatalog, fetchCodexModelList } from "./codexModels.js";
-import { CliModelCatalog, invalidModelMessage, judgeModel, modelAction, modelWarning, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel, runCli, type ModelVerdict } from "./modelCatalog.js";
+import { invalidModelMessage, judgeModel, modelAction, modelWarning, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel, type ModelVerdict } from "./modelCatalog.js";
 import { Session } from "./session.js";
 import { CheckpointScheduler, checkpointTranscript, sweepCheckpoints, findCodexRolloutPath, readCheckpointText, restoreFromCheckpoint as restoreCheckpointFile } from "./checkpoints.js";
 import { buildResumeSummary } from "./resumeSummary.js";
@@ -401,8 +401,8 @@ export class SessionManager {
   private readonly checkpointStamps = new Map<string, string>();
   private readonly checkpoints = new CheckpointScheduler((id) => this.runCheckpoint(id), { onError: (id, error) => log.warn("checkpoint.failed", { sessionId: id, error: error instanceof Error ? error.message : String(error) }) });
   private readonly codexModelCatalog: CodexModelCatalog;
-  private readonly opencodeCatalog: CliModelCatalog;
-  private readonly agyCatalog: CliModelCatalog;
+  private readonly opencodeCatalog: CodexModelCatalog;
+  private readonly agyCatalog: CodexModelCatalog;
   /** What opencode / antigravity actually run, from the provider's own record, per live session (not persisted: re-detected after a restart). */
   private readonly actualModels = new Map<string, { requested: string; actual: string; mismatch: boolean; warning: string | null }>();
   private readonly modelWatchers = new Map<string, NodeJS.Timeout>();
@@ -443,9 +443,9 @@ export class SessionManager {
     private readonly vault: Vault,
   ) {
     this.codexModelCatalog = new CodexModelCatalog((userId) => this.discoverCodexModels(userId), config.models.codex);
-    const cliEnv = (extra: Record<string, string>): NodeJS.ProcessEnv => ({ PATH: process.env.PATH, HOME: process.env.HOME, ...extra });
-    this.opencodeCatalog = new CliModelCatalog(() => runCli(config.providers.opencode, ["models"], cliEnv({ OPENCODE_DISABLE_AUTOUPDATE: "1" })), parseOpencodeModels, config.models.opencode);
-    this.agyCatalog = new CliModelCatalog(() => runCli(config.providers.antigravity, ["models"], cliEnv({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" })), parseAgyModels, config.models.antigravity);
+    // Per user, inside the user's sandbox: the CLI lists only the providers that user is logged in to (e.g. opencode's Google models need ~/.local/share/opencode/auth.json).
+    this.opencodeCatalog = new CodexModelCatalog((userId) => this.discoverCliModels(userId, "opencode"), config.models.opencode);
+    this.agyCatalog = new CodexModelCatalog((userId) => this.discoverCliModels(userId, "antigravity"), config.models.antigravity);
     this.reaper = setInterval(() => void this.reap(), REAP_INTERVAL_MS);
     this.reaper.unref();
     const first = setTimeout(() => void this.sweepCheckpointsOnce(), CHECKPOINT_SWEEP_FIRST_MS);
@@ -522,16 +522,45 @@ export class SessionManager {
   }
 
   /** opencode / antigravity: the CLI's own catalog (cached), the configured list when the CLI cannot be run or the operator pinned one. */
-  async cliModels(provider: "opencode" | "antigravity"): Promise<ModelEntry[]> {
-    if (provider === "opencode") return this.config.opencodeModelsOverridden ? this.config.models.opencode : this.opencodeCatalog.get();
-    return this.config.antigravityModelsOverridden ? this.config.models.antigravity : this.agyCatalog.get();
+  async cliModels(userId: string, provider: "opencode" | "antigravity"): Promise<ModelEntry[]> {
+    if (provider === "opencode") return this.config.opencodeModelsOverridden ? this.config.models.opencode : this.opencodeCatalog.get(userId);
+    return this.config.antigravityModelsOverridden ? this.config.models.antigravity : this.agyCatalog.get(userId);
+  }
+
+  /** Runs `opencode models` / `agy models` as the user inside their sandbox (their HOME, their logins). An empty or failed run falls back to the configured list. */
+  private async discoverCliModels(userId: string, provider: "opencode" | "antigravity"): Promise<ModelEntry[]> {
+    this.cancelLock(userId);
+    let handle: ShardHandle;
+    try {
+      handle = await this.shards.wake(userId);
+    } catch (error) {
+      if (this.shards.isAwake(userId) && !this.hasActiveProcess(userId)) this.scheduleLock(userId);
+      throw error;
+    }
+    try {
+      const profile: RuntimeProfile = { claudeAutoApprove: false, codexAutoApprove: false, opencodeAutoApprove: false, antigravityAutoApprove: false, gitName: null, gitEmail: null, gitCoauthor: "", githubToken: null };
+      const env = buildSessionEnv(this.config, provider, profile, "model-discovery");
+      if (provider === "opencode") env.OPENCODE_DISABLE_AUTOUPDATE = "1";
+      else env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+      const text = await new Promise<string>((resolveRun) => {
+        const child = this.shards.driver.spawn(handle, { file: this.config.providers[provider], args: ["models"], env, cwd: ".", cols: 4096, rows: 100 });
+        let out = "";
+        const timer = setTimeout(() => child.kill(), 30_000);
+        const onData = child.onData((data) => { if (out.length < 4 * 1024 * 1024) out += data; });
+        child.onExit(() => { clearTimeout(timer); onData.dispose(); resolveRun(stripAnsi(out).replace(/\r/g, "")); });
+      });
+      const models = provider === "opencode" ? parseOpencodeModels(text) : parseAgyModels(text);
+      return models.length ? models : this.config.models[provider];
+    } finally {
+      if (!this.hasActiveProcess(userId)) this.scheduleLock(userId);
+    }
   }
 
   /** The model list a requested id is validated against (shell has none). */
   private async providerModelList(userId: string, provider: ProviderId): Promise<ModelEntry[]> {
     if (provider === "shell") return [];
     if (provider === "codex") return this.codexModels(userId);
-    if (provider === "opencode" || provider === "antigravity") return this.cliModels(provider);
+    if (provider === "opencode" || provider === "antigravity") return this.cliModels(userId, provider);
     return this.config.models[provider];
   }
 
@@ -558,7 +587,7 @@ export class SessionManager {
       const files = readdirSync(dir).map((name) => ({ name, mtime: statSync(join(dir, name)).mtimeMs })).filter((f) => f.mtime >= startedAt - 5_000).sort((a, b) => a.mtime - b.mtime).slice(-4);
       for (const f of files) text += readFileSync(join(dir, f.name), "utf8") + "\n";
     } catch { return null; }
-    return judgeModel("antigravity", requested, parseAgyLog(text, requested), await this.cliModels("antigravity"));
+    return judgeModel("antigravity", requested, parseAgyLog(text, requested), await this.cliModels(row.user_id, "antigravity"));
   }
 
   /**
