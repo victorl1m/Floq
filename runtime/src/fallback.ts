@@ -134,7 +134,12 @@ export interface FallbackState {
   /** Sandbox paths of the handoff files written for this fallback (the Codex step). */
   handoffs?: string[];
   keep?: boolean;
+  /** Paused only: when the agent started waiting for the limit (ms epoch). The idle-sleep clock of a waiting agent counts from here, not from the CLI's countdown redraws. */
+  waitingAt?: number;
 }
+
+/** What Floq types into an agent whose usage limit reset. */
+export const PROCEED_TEXT = "proceed";
 
 /** User-level record that the active Claude account was switched away from `slot`, to be restored at the reset. */
 export interface AccountReturn { slot: string; window: string; resetsAt: string | null }
@@ -323,6 +328,8 @@ export class FallbackService {
   private readonly debounce = new Map<string, NodeJS.Timeout>();
   private readonly evaluating = new Map<string, Promise<void>>();
   private readonly restoring = new Map<string, Promise<void>>();
+  /** Agents waiting for a usage limit (paused state) -> since when. Rebuilt from the database at start(). */
+  private readonly waiting = new Map<string, number>();
   private readonly screen = new Map<string, string>();
   private readonly ttyEvents = new Map<string, { rateLimitType: string; kind: LimitKind; resetsAt: string | null; text: string }>();
   private stopped = false;
@@ -348,7 +355,10 @@ export class FallbackService {
   /** Rebuild reset timers from the database (called once at boot). */
   async start(): Promise<void> {
     const found = await this.pool.query(`SELECT ${COLUMNS} FROM agent_sessions WHERE fallback_state IS NOT NULL`);
-    for (const row of found.rows as AgentRow[]) if (row.fallback_state && !row.fallback_state.keep && row.fallback_state.current.kind !== "account") this.schedule(row.id, row.user_id, row.fallback_state.resetsAt);
+    for (const row of found.rows as AgentRow[]) {
+      if (row.fallback_state?.current.kind === "paused") this.waiting.set(row.id, row.fallback_state.waitingAt ?? this.now());
+      if (row.fallback_state && !row.fallback_state.keep && row.fallback_state.current.kind !== "account") this.schedule(row.id, row.user_id, row.fallback_state.resetsAt);
+    }
     const returns = await this.pool.query("SELECT user_id, claude_account_return FROM user_settings WHERE claude_account_return IS NOT NULL");
     for (const r of returns.rows as Array<{ user_id: string; claude_account_return: AccountReturn }>) this.scheduleAccountReturn(r.user_id, r.claude_account_return.resetsAt);
   }
@@ -515,12 +525,21 @@ export class FallbackService {
     // "No step" while an account or Codex step IS enabled means they exist but had no room: word the badge accordingly.
     const stepsOn = override === "default" && settings.steps.some((st) => st.enabled && ((st.kind === "account" && hadReserves) || st.kind === "codex"));
     const parkReason = plan.reason === "no_step" && stepsOn ? "steps_unavailable" : plan.reason;
-    const parked: FallbackState = { ...base, current: { kind: "paused" }, parkReason };
+    // Waiting for the limit: the agent is NOT slept. Its process stays up and idle in its terminal; Floq types "proceed" at the reset
+    // (restoreOnce). The normal idle timeout may still put it to sleep meanwhile; the reset then resumes it first. The state, with the
+    // reset time, is persisted in the row and re-armed by start().
+    const waitingAt = state?.current.kind === "paused" && state.waitingAt ? state.waitingAt : now;
+    const parked: FallbackState = { ...base, current: { kind: "paused" }, parkReason, waitingAt };
     await this.pool.query("UPDATE agent_sessions SET fallback_state = $3, fallback_last_event = $4 WHERE id = $1 AND user_id = $2", [id, userId, JSON.stringify(parked), event.uuid]);
-    this.tellParent(row, userId, event, `paused until ${resetClock(event.resetsAt)}; it continues on its own`);
+    this.waiting.set(id, waitingAt);
+    this.tellParent(row, userId, event, `waiting for the limit; Floq will send '${PROCEED_TEXT}' at ${resetClock(event.resetsAt)}`);
     log.info("fallback.park", { sessionId: id, window: event.rateLimitType, reason: plan.reason });
     this.schedule(id, userId, event.resetsAt);
-    await this.host.sleep(id, plan.reason === "fallback_loop" ? "fallback-loop" : "usage-limit");
+  }
+
+  /** Since when (ms) this agent waits for a usage limit, or null. The manager measures its idle timeout from here (the CLI's countdown keeps redrawing the terminal). */
+  waitingSince(id: string): number | null {
+    return this.waiting.get(id) ?? null;
   }
 
   /** One short notice to the parent per agent and window, so an orchestrator is not left waiting silently. */
@@ -799,14 +818,16 @@ export class FallbackService {
     if (state.current.kind === "paused") {
       if (this.host.isLive(id, userId)) {
         await this.pool.query("UPDATE agent_sessions SET model = $3, fallback_state = NULL WHERE id = $1 AND user_id = $2", [id, userId, originModel]);
-        // A live CLI may be sitting in its own "continuing automatically at <time>" wait, which ignores a reset that came early: the typed
-        // notice cancels that wait (Esc first, see typeMessage) so the agent continues now. Fire and forget, like notifyParent.
-        void this.host.notifyParent(userId, id, "[Floq] Your usage limit reset. Continue the task you were working on.").catch(() => undefined);
+        this.waiting.delete(id);
+        // The agent kept running idle in its terminal: type "proceed" once (the state is already cleared, so it is never sent twice).
+        // A CLI sitting in its own "continuing automatically at <time>" wait gets an Esc first (see typeMessage), so it acts now.
+        void this.host.notifyParent(userId, id, PROCEED_TEXT).catch(() => undefined);
         return;
       }
       // Wake first, clear after: a resume that fails keeps the state and tries again later, it never strands the agent.
       await this.pool.query("UPDATE agent_sessions SET model = $3 WHERE id = $1 AND user_id = $2", [id, userId, originModel]);
-      this.host.queueNotice(id, "[Floq] Your usage limit reset. Continue the task you were working on.");
+      // Put to sleep by the idle timeout while waiting: resume the same conversation, then type "proceed" once it is ready.
+      this.host.queueNotice(id, PROCEED_TEXT);
       try {
         await this.host.resume(userId, id);
       } catch (error) {
@@ -815,6 +836,7 @@ export class FallbackService {
         throw error;
       }
       await clear();
+      this.waiting.delete(id);
       return;
     }
     // Model step. User intent wins: a model changed by hand cancels the swap-back.
@@ -860,6 +882,7 @@ export class FallbackService {
     if (row?.fallback_state?.current.kind !== "paused") return;
     const timer = this.timers.get(id);
     if (timer) { clearTimeout(timer); this.timers.delete(id); }
+    this.waiting.delete(id);
     const state = row.fallback_state;
     const originModel = state.lowered && row.model === state.lowered ? state.origin.model : row.model;
     await this.pool.query("UPDATE agent_sessions SET model = $3, fallback_state = NULL, fallback_last_event = COALESCE($4, fallback_last_event) WHERE id = $1 AND user_id = $2", [id, userId, originModel, state.lastEventUuid ?? null]);
@@ -996,6 +1019,6 @@ export function fallbackBadge(state: FallbackState | null | undefined): Fallback
     case "model": return { kind: "model", label: state.current.model ? modelLabel(state.current.model) : "lower model", ...common };
     case "account": return { kind: "account", label: state.current.label ?? "another account", ...common };
     case "codex": return { kind: "codex", label: "Codex", ...common };
-    default: return { kind: "paused", label: "Paused", ...common, ...(state.parkReason ? { reason: state.parkReason } : {}) };
+    default: return { kind: "paused", label: "Waiting for limit", ...common, ...(state.parkReason ? { reason: state.parkReason } : {}) };
   }
 }

@@ -183,7 +183,7 @@ test("T-5 model swap: row model updated, strict restart once, notice queued once
 test("5 h limit with default settings parks the agent (no pointless model swap) and keeps its model", async () => {
   const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
   await h.svc.evaluate("a1", "u1");
-  assert.deepEqual(h.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(h.calls, []);
   assert.equal(h.row.model, "opus");
   assert.equal(h.row.fallback_state?.current.kind, "paused");
   h.svc.stop();
@@ -209,7 +209,7 @@ test("no action while output is still flowing, for an expired record, or when th
 test("per-agent 'pause' override parks instead of changing model", async () => {
   const h = harness({ transcript: jl(limit(fiveHour, "seven_day_opus", "e1")), override: "pause" });
   await h.svc.evaluate("a1", "u1");
-  assert.deepEqual(h.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(h.calls, []);
   assert.equal(h.row.model, "opus");
   h.svc.stop();
 });
@@ -220,7 +220,7 @@ test("T-10 same window blocked again right after a model step: step marked ineff
   h.state.transcript = jl(limit(fiveHour, "seven_day_opus", "e2"));
   h.advance(60_000);
   await h.svc.evaluate("a1", "u1");
-  assert.deepEqual(h.calls, ["restart:sonnet", "sleep:usage-limit"]);
+  assert.deepEqual(h.calls, ["restart:sonnet"]);
   assert.deepEqual(h.row.fallback_state?.ineffective, ["model@seven_day_opus"]);
   h.svc.stop();
 });
@@ -266,19 +266,67 @@ test("swap-back off keeps the model (Return now still works); Keep cancels the s
   h.svc.stop(); k.svc.stop();
 });
 
-test("parked agent: the reset resumes it with a continue notice; a manual resume clears the pause", async () => {
-  const h = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")) });
+test("limit hit: the agent is NOT slept; it waits (badge, persisted reset time) and a manual resume clears the wait", async () => {
+  const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
   await h.svc.evaluate("a1", "u1");
+  assert.ok(!h.calls.some((c) => c.startsWith("sleep")), "no sleep");
+  assert.equal(h.state.live, true, "the process keeps running");
+  assert.equal(h.row.fallback_state?.current.kind, "paused");
+  assert.ok(h.row.fallback_state?.resetsAt && h.row.fallback_state.waitingAt, "reset time and wait start are persisted");
+  assert.equal(fallbackBadge(h.row.fallback_state)?.label, "Waiting for limit");
+  assert.ok(h.svc.waitingSince("a1") !== null);
+  assert.equal((h.svc as unknown as { timers: Map<string, unknown> }).timers.size, 1, "proceed is scheduled at the reset");
+  await h.svc.userResumed("a1", "u1");
+  assert.equal(h.row.fallback_state, null);
+  assert.equal(h.svc.waitingSince("a1"), null);
+  h.svc.stop();
+});
+
+test("reset of a live waiting agent types 'proceed' exactly once; a new limit after it waits again", async () => {
+  const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")), usedPercent: 0 });
+  await h.svc.evaluate("a1", "u1");
+  h.calls.length = 0; h.notices.length = 0;
+  const onReset = () => (h.svc as unknown as { onReset(id: string, userId: string, attempt: number): Promise<void> }).onReset("a1", "u1", 1);
+  h.advance(2 * 3_600_000); // past the reset plus margin
+  await onReset();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(h.calls, ["parent:a1"], "typed into the agent's own terminal, no resume");
+  assert.deepEqual(h.notices, ["PARENT proceed"]);
+  assert.equal(h.row.fallback_state, null);
+  await onReset(); // state is gone: a second timer fire sends nothing
+  assert.deepEqual(h.notices, ["PARENT proceed"], "once");
+  // It hits the limit again: waits for the next reset.
+  h.state.transcript = jl(limit(fiveHour, "five_hour", "e2", Math.floor((Date.now() + 3 * 3_600_000) / 1000)));
   h.calls.length = 0;
+  await h.svc.evaluate("a1", "u1");
+  assert.equal(h.row.fallback_state?.current.kind, "paused");
+  assert.ok(!h.calls.some((c) => c.startsWith("sleep")));
+  h.svc.stop();
+});
+
+test("a waiting agent put to sleep by the idle timeout is resumed at the reset, then 'proceed' is typed after launch", async () => {
+  const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
+  await h.svc.evaluate("a1", "u1");
+  h.state.live = false; // the manager's idle sleep
+  h.calls.length = 0; h.notices.length = 0;
   await h.svc.restore("a1", "u1", { force: false });
   assert.deepEqual(h.calls, ["resume"]);
-  assert.deepEqual(h.notices, ["[Floq] Your usage limit reset. Continue the task you were working on."]);
+  assert.deepEqual(h.notices, ["proceed"], "queued, typed once the resumed TUI is ready");
   assert.equal(h.row.fallback_state, null);
-  const m = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")) });
-  await m.svc.evaluate("a1", "u1");
-  await m.svc.userResumed("a1", "u1");
-  assert.equal(m.row.fallback_state, null);
-  h.svc.stop(); m.svc.stop();
+  assert.equal(h.svc.waitingSince("a1"), null);
+  h.svc.stop();
+});
+
+test("restart re-arms the proceed timer of a waiting agent from the persisted state", async () => {
+  const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
+  await h.svc.evaluate("a1", "u1");
+  h.svc.stop();
+  const fresh = harness({ transcript: "" });
+  fresh.row.fallback_state = h.row.fallback_state;
+  await fresh.svc.start();
+  assert.equal((fresh.svc as unknown as { timers: Map<string, unknown> }).timers.size, 1);
+  assert.equal(fresh.svc.waitingSince("a1"), h.row.fallback_state!.waitingAt);
+  fresh.svc.stop();
 });
 
 test("T-9 reset timer still blocked: stays on the fallback and retries instead of swapping back", async () => {
@@ -328,7 +376,7 @@ test("T-12 SettingsStore: usageFallback defaults, patch validation, persisted as
 test("review 1: a manual resume keeps the handled-record dedupe, so the same limit record does not re-park the agent", async () => {
   const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
   await h.svc.evaluate("a1", "u1");
-  assert.deepEqual(h.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(h.calls, []);
   await h.svc.userResumed("a1", "u1");
   assert.equal(h.row.fallback_state, null);
   assert.equal(h.row.fallback_last_event, "e1");
@@ -341,6 +389,7 @@ test("review 1: a manual resume keeps the handled-record dedupe, so the same lim
 test("review 1: a resume that fails at reset keeps the state and a retry timer (the agent is not stranded)", async () => {
   const h = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")), failResume: true });
   await h.svc.evaluate("a1", "u1");
+  h.state.live = false; // put to sleep by the idle timeout while waiting
   await assert.rejects(h.svc.restore("a1", "u1", { force: false }), /resume failed/);
   assert.equal(h.row.fallback_state?.current.kind, "paused");
   assert.equal((h.svc as unknown as { timers: Map<string, unknown> }).timers.size, 1, "retry timer armed");
@@ -514,7 +563,7 @@ test("T-4 account step: skipped when the reserve account is also full; the agent
     const a = fakeAccounts({ usage }); h.svc.accounts = a.api;
     await h.svc.evaluate("a1", "u1");
     assert.deepEqual(a.st.switches, []);
-    assert.deepEqual(h.calls, ["sleep:usage-limit"]);
+    assert.deepEqual(h.calls, []);
     h.svc.stop();
   }
 });
@@ -536,7 +585,7 @@ test("T-4 account step: on by default (a 5 h block cannot be helped by a smaller
   const a2 = fakeAccounts({ usage: okUsage }); only.svc.accounts = a2.api;
   await only.svc.evaluate("a1", "u1");
   assert.deepEqual(a2.st.switches, []);
-  assert.deepEqual(only.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(only.calls, []);
   off.svc.stop(); only.svc.stop();
 });
 
@@ -601,7 +650,7 @@ test("T-10 same window blocked again right after an account switch: step ineffec
   h.advance(60_000);
   await h.svc.evaluate("a1", "u1");
   assert.deepEqual(a.st.switches, ["acct_b0b0b0b0"]);
-  assert.deepEqual(h.calls, ["restart:opus", "sleep:usage-limit"]);
+  assert.deepEqual(h.calls, ["restart:opus"]);
   assert.deepEqual(h.row.fallback_state?.ineffective, []);
   assert.deepEqual(h.row.fallback_state?.tried?.map((t) => t.slot).sort(), ["acct_b0b0b0b0", "primary"], "both blocked slots are remembered, none is left to try");
   h.svc.stop();
@@ -655,15 +704,15 @@ test("T-4 codex step: skipped when Codex is not usable, with 'Model only' overri
   const unusable = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")), settings: codexChain() });
   unusable.svc.codex = codexPort(false);
   await unusable.svc.evaluate("a1", "u1");
-  assert.deepEqual(unusable.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(unusable.calls, []);
   const only = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")), settings: codexChain(), override: "model" });
   only.svc.codex = codexPort();
   await only.svc.evaluate("a1", "u1");
-  assert.deepEqual(only.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(only.calls, []);
   const off = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")) });
   off.svc.codex = codexPort();
   await off.svc.evaluate("a1", "u1");
-  assert.deepEqual(off.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(off.calls, []);
   // order: with model first, an Opus-weekly block downgrades instead of going to Codex; with codex first it goes to Codex
   const modelFirst = harness({ transcript: jl(limit(fiveHour, "seven_day_opus", "e1")), settings: codexChain(["model", "codex", "account"]) });
   modelFirst.svc.codex = codexPort();
@@ -753,7 +802,7 @@ test("T-10 same window blocked again right after the Codex step: marked ineffect
   h.calls.length = 0;
   await h.svc.evaluate("a1", "u1");
   assert.deepEqual(h.row.fallback_state?.ineffective, ["codex@five_hour"]);
-  assert.deepEqual(h.calls, ["sleep:usage-limit"]);
+  assert.deepEqual(h.calls, []);
   h.svc.stop();
 });
 
@@ -941,7 +990,7 @@ test("advisor parent notice: one short message to the parent per agent and windo
   assert.equal(h.calls.filter((c) => c.startsWith("parent:")).length, 1, "same window: no second notice");
   const parked = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")), parent: "11111111-2222-4333-8444-555555555555" });
   await parked.svc.evaluate("a1", "u1");
-  assert.match(parked.notices.find((n) => n.startsWith("PARENT "))!, /paused until \d\d:\d\d UTC; it continues on its own/);
+  assert.match(parked.notices.find((n) => n.startsWith("PARENT "))!, /waiting for the limit; Floq will send 'proceed' at \d\d:\d\d UTC/);
   const orphan = harness({ transcript: jl(limit(fiveHour, "five_hour", "e1")) });
   await orphan.svc.evaluate("a1", "u1");
   assert.equal(orphan.calls.filter((c) => c.startsWith("parent:")).length, 0, "an agent without a parent tells nobody");

@@ -63,6 +63,7 @@ export class Session {
   private _signal: number | null = null;
   private _seq = 0;
   private _lastActivity = Date.now();
+  private _lastInputAt = Date.now();
 
   private readonly pty: PtyProcess;
   private readonly outputBufferBytes: number;
@@ -145,6 +146,11 @@ export class Session {
 
   get lastActivity(): number {
     return this._lastActivity;
+  }
+
+  /** Last time something was typed into the terminal (not output): the idle clock of an agent that waits for a usage limit. */
+  get lastInputAt(): number {
+    return this._lastInputAt;
   }
 
   /** Start of the current awake period (ms). */
@@ -241,7 +247,7 @@ export class Session {
 
   write(data: string): void {
     if (!this.isAlive || this.disposed) return;
-    this._lastActivity = Date.now();
+    this._lastActivity = this._lastInputAt = Date.now();
     this.pty.write(data);
   }
 

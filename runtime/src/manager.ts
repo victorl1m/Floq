@@ -425,7 +425,7 @@ export class SessionManager {
   private readyListeners?: Array<(userId: string, sessionId: string) => void>;
   private bootNotices?: Map<string, string>;
   /** Usage-limit fallback (set by index.ts); fed every Claude PTY output frame. */
-  fallback?: { onOutput(id: string, userId: string, data?: string): void; sweep?(live: Array<{ id: string; userId: string }>): void; beforeLaunch?(row: { id: string; user_id: string; provider: string; model: string | null }): Promise<{ model: string | null; notice?: string } | null> };
+  fallback?: { waitingSince?(id: string): number | null; onOutput(id: string, userId: string, data?: string): void; sweep?(live: Array<{ id: string; userId: string }>): void; beforeLaunch?(row: { id: string; user_id: string; provider: string; model: string | null }): Promise<{ model: string | null; notice?: string } | null> };
   /** Extra Claude logins (set by index.ts): attributes CLI-refreshed credentials to the right account and forgets extras on disconnect. */
   accounts?: { adoptAttributed(userId: string, data: CredentialData): Promise<"single" | "active" | "reserve" | "unmatched" | "retry">; reset(userId: string): Promise<void> };
   /** Test hook: overrides the TUI-ready detection timing. */
@@ -3502,7 +3502,10 @@ export class SessionManager {
     const now = Date.now();
     for (const session of [...this.live.values()]) {
       if (!session.isAlive || this.logins.has(session.id)) continue;
-      const idle = this.config.idleTimeoutMs > 0 && now - session.lastActivity > this.config.idleTimeoutMs;
+      // An agent waiting for a usage limit sits idle while the CLI redraws its countdown: its idle clock counts from the wait start / last typed input.
+      const waitingSince = this.fallback?.waitingSince?.(session.id) ?? null;
+      const lastActive = waitingSince === null ? session.lastActivity : Math.max(waitingSince, session.lastInputAt);
+      const idle = this.config.idleTimeoutMs > 0 && now - lastActive > this.config.idleTimeoutMs;
       const old = this.config.maxLifetimeMs > 0 && now - session.startedAtMs > this.config.maxLifetimeMs;
       if (idle || old) {
         await this.sleepSession(session.id, idle ? "idle" : "lifetime").catch((error) =>

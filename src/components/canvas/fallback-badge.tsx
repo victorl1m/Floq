@@ -16,7 +16,7 @@ function resetText(resetsAt: string | null): string | null {
 
 export function fallbackBadgeText(fallback: SessionFallback): string {
     const reset = resetText(fallback.resetsAt);
-    return fallback.kind === "paused" ? `Paused${reset ? ` · ${reset}` : ""}` : `Fallback: ${fallback.label}`;
+    return fallback.kind === "paused" ? `Waiting for limit${reset ? ` until ${reset}` : ""}` : `Fallback: ${fallback.label}`;
 }
 
 /** Card badge for an agent on a usage-limit fallback. The popover explains it and offers Return now / Keep. */
@@ -59,11 +59,11 @@ export function FallbackBadge({ sessionId, fallback }: { sessionId: string; fall
                 </button>
             </PopoverTrigger>
             <PopoverContent className="w-72 text-xs" align="start">
-                <p className="font-medium">{paused ? "Paused: usage limit reached" : fallback.kind === "account" ? `Running on your ${fallback.label} Claude account` : `Running on ${fallback.label}`}</p>
+                <p className="font-medium">{paused ? "Waiting for the usage limit" : fallback.kind === "account" ? `Running on your ${fallback.label} Claude account` : `Running on ${fallback.label}`}</p>
                 <p className="mt-1 leading-relaxed text-muted-foreground">
-                    {paused ? "This agent is waiting for your Claude usage limit to reset" : fallback.kind === "account" ? "Your main Claude account reached a usage limit; all your Claude agents use the other account" : fallback.kind === "codex" ? "A Claude usage limit was reached; Codex continues this task from a handoff summary (a new conversation, same agent)" : `A Claude usage limit was reached while on ${fallback.originLabel}`}
+                    {paused ? "This agent is idle and waiting for your Claude usage limit to reset" : fallback.kind === "account" ? "Your main Claude account reached a usage limit; all your Claude agents use the other account" : fallback.kind === "codex" ? "A Claude usage limit was reached; Codex continues this task from a handoff summary (a new conversation, same agent)" : `A Claude usage limit was reached while on ${fallback.originLabel}`}
                     {reset ? ` (resets ${reset}).` : "."}{" "}
-                    {paused ? "It continues on its own then." : fallback.keep ? "It will stay as it is." : fallback.kind === "account" ? "Your main account comes back when its limit resets." : fallback.kind === "codex" ? "It returns to Claude when the limit resets." : `It switches back to ${fallback.originLabel} when the limit resets.`}
+                    {paused ? "Floq will send \"proceed\" to it then." : fallback.keep ? "It will stay as it is." : fallback.kind === "account" ? "Your main account comes back when its limit resets." : fallback.kind === "codex" ? "It returns to Claude when the limit resets." : `It switches back to ${fallback.originLabel} when the limit resets.`}
                 </p>
                 <div className="mt-3 flex gap-2">
                     <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void act("return")}>

@@ -46,7 +46,7 @@ for (const kind of ['model', 'paused']) {
     await open(page, `?kind=${kind}&theme=dark`);
     const badge = page.getByTestId('fallback-badge');
     await expect(badge).toHaveAttribute('data-kind', kind);
-    await expect(badge).toContainText(kind === 'paused' ? 'Paused' : 'Fallback: Sonnet');
+    await expect(badge).toContainText(kind === 'paused' ? 'Waiting for limit' : 'Fallback: Sonnet');
     await badge.click();
     await expect(page.getByText('resets', { exact: false }).first()).toBeVisible();
     if (kind === 'model') {
