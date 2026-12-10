@@ -18,6 +18,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { canReadClipboard, copyText, readClipboardText } from "@/lib/clipboard";
 import { classifyPaste, readNativeImage } from "@/lib/paste";
 import { parseOsc52 } from "@/lib/osc52";
+import { createWriteBatcher } from "@/lib/terminal-write-batcher";
 import { HeldInput } from "@/lib/held-input";
 import { MAX_UPLOAD_COUNT, browserUploadItems, shellQuote, tauriDropItems, uploadBatch, type UploadItem } from "./upload-toast";
 
@@ -117,6 +118,10 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
     // True while replayed (buffered) output is being parsed; OSC 52 clipboard writes are ignored then.
     const replayingRef = useRef(false);
     const replayUntilRef = useRef(0);
+    // Set once the replay of a connection has been parsed (scroll to the end and unhide happen once, not per frame).
+    const replayDoneRef = useRef(true);
+    // The boundary between replay and live output is marked once per connection.
+    const replayBoundaryRef = useRef(true);
     const runRef = useRef<string | null>(null);
     const upsertRef = useRef(upsertSession);
     upsertRef.current = embedded ? embedded.onSession : upsertSession;
@@ -511,6 +516,8 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
         let attempt = 0;
         let timer: ReturnType<typeof setTimeout> | undefined;
         let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+        // One xterm write per animation frame instead of one per websocket frame.
+        const batch = createWriteBatcher(() => termRef.current);
 
         const connect = () => {
             const term = termRef.current;
@@ -540,6 +547,8 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
                         // builds hello and the replay in one tick, so later frames are live.
                         replayUntilRef.current = frame.session.seq;
                         replayingRef.current = true;
+                        replayDoneRef.current = false;
+                        replayBoundaryRef.current = false;
                         if (lastSeqRef.current < frame.session.seq) {
                             setReloading(true);
 
@@ -549,6 +558,7 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
                         upsertRef.current(frame.session);
                         if (restarted) {
                             // A resumed session starts a new PTY with seq back at 0: start over.
+                            batch.clear();
                             term.reset();
                             lastSeqRef.current = 0;
                             ws.close();
@@ -558,18 +568,24 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
                     case "output":
                         if (frame.seq > lastSeqRef.current) {
                             lastSeqRef.current = frame.seq;
-                            if (frame.seq >= replayUntilRef.current) {
-                                clearTimeout(reloadTimer);
-                                term.write("", () => { term.scrollToBottom(); setReloading(false); });
-                            }
-                            if (replayingRef.current && frame.seq > replayUntilRef.current) {
+                            if (!replayBoundaryRef.current && frame.seq > replayUntilRef.current) {
+                                replayBoundaryRef.current = true;
                                 // First live frame: xterm parses writes in order, so this empty write's
                                 // callback runs once all replay is parsed and before this frame is.
+                                batch.flush();
                                 term.write("", () => {
                                     replayingRef.current = false;
                                 });
                             }
-                            term.write(frame.data);
+                            batch.push(frame.data);
+                            if (!replayDoneRef.current && frame.seq >= replayUntilRef.current) {
+                                // Once per connection. Doing this on every live frame forced the viewport to the
+                                // bottom (scroll jumps while reading history) and set React state per frame.
+                                replayDoneRef.current = true;
+                                clearTimeout(reloadTimer);
+                                batch.flush();
+                                term.write("", () => { term.scrollToBottom(); setReloading(false); });
+                            }
                             outputRef.current?.(frame.data);
                         }
                         break;
@@ -578,6 +594,7 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
                         upsertRef.current(frame.session);
                         break;
                     case "error":
+                        batch.flush();
                         term.write(`\r\n\x1b[31m[floq] ${frame.message}\x1b[0m\r\n`);
                         break;
                     default:
@@ -597,6 +614,7 @@ export default function SessionTerminal({ sessionId, active, titlebarActions = t
             stopped = true;
             clearTimeout(timer);
             clearTimeout(reloadTimer);
+            batch.dispose(); // lastSeq already counts these frames: write them so a reconnect does not lose them
             const ws = wsRef.current;
             wsRef.current = null;
             ws?.close();

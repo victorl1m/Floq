@@ -1,4 +1,5 @@
 import { memo, useEffect, useRef } from "react";
+import { createWriteBatcher } from "@/lib/terminal-write-batcher";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { MONO_FONT_FAMILY, loadMonoFont } from "@/lib/fonts";
@@ -71,6 +72,7 @@ export default memo(function SessionMirror({ session, interactive = false }: { s
     let lastSeq = 0;
     let run: string | null = null;
     let attempt = 0;
+    const batch = createWriteBatcher(() => term);
 
     const rescale = () => {
       const screen = stage.querySelector<HTMLElement>(".xterm-screen");
@@ -94,7 +96,7 @@ export default memo(function SessionMirror({ session, interactive = false }: { s
           const s = frame.session;
           if (frame.type === "hello") {
             const startedAt = String(s.startedAt);
-            if ((run !== null && run !== startedAt) || lastSeq > s.seq) { t.reset(); lastSeq = 0; ws?.close(); }
+            if ((run !== null && run !== startedAt) || lastSeq > s.seq) { batch.clear(); t.reset(); lastSeq = 0; ws?.close(); }
             run = startedAt;
           }
           if (s.cols > 0 && s.rows > 0 && (s.cols !== t.cols || s.rows !== t.rows)) {
@@ -103,7 +105,7 @@ export default memo(function SessionMirror({ session, interactive = false }: { s
           }
         } else if (frame.type === "output" && frame.seq > lastSeq) {
           lastSeq = frame.seq;
-          t.write(frame.data);
+          batch.push(frame.data);
         }
       };
       ws.onclose = () => {
@@ -139,6 +141,7 @@ export default memo(function SessionMirror({ session, interactive = false }: { s
 
     return () => {
       disposed = true;
+      batch.dispose();
       clearTimeout(timer);
       observer?.disconnect();
       ws?.close();
