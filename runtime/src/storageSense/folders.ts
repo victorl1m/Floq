@@ -59,7 +59,7 @@ export async function topFolders(home: string, options: TopFoldersOptions): Prom
   ];
   const run = async (rel: string, extra: string[], timeout: number): Promise<{ path: string; bytes: number }[]> => {
     const abs = rel ? join(home, rel) : home;
-    const r = await du(["-x", "-B1", "-d1", ...extra, "--", abs], Math.max(500, timeout));
+    const r = await du(["-x", "-B1", "-d1", ...extra, "--", abs], Math.max(500, Math.floor(timeout)));
     if (r.timedOut) partial = true;
     unreadable += r.stderr.split("\n").filter((l) => /Permission denied|cannot (read|access)/.test(l)).length;
     return parseDu(r.stdout).map((e) => ({ path: e.path === abs ? rel : e.path.startsWith(abs + "/") ? (rel ? `${rel}/` : "") + e.path.slice(abs.length + 1) : "", bytes: e.bytes })).filter((e) => e.path !== "" || e.bytes < 0);

@@ -226,7 +226,7 @@ const mountStormGuard = new RestartStormGuard();
     run: (userId, config, options) => storageSense.run(userId, config, options),
     freePercent: (userId) => host.freePercent(userId),
     disk: (userId) => host.disk(userId),
-    measureUsage: async (userId, budgetMs) => { const home = host.homeOf(userId); return home ? measureUsage(home, { budgetMs }) : null; },
+    measureUsage: async (userId, budgetMs, onProgress) => { const home = host.homeOf(userId); return home ? measureUsage(home, { budgetMs, onProgress }) : null; },
     topFolders: async (userId, budgetMs) => { const home = host.homeOf(userId); return home ? topFolders(home, { budgetMs }) : null; },
     notify: async (userId, note) => { await notifications.create(userId, { title: note.title, body: note.body, level: note.level, category: "system" }); },
   });

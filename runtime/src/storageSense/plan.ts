@@ -8,8 +8,8 @@
 
 export const DAY_MS = 24 * 3600 * 1000;
 
-export type Category = "worktree" | "branch" | "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache" | "orphan";
-export const CATEGORIES: readonly Category[] = ["worktree", "branch", "scratchpad", "attachment", "tmp", "build", "history", "checkpoint", "pkgcache", "orphan"];
+export type Category = "worktree" | "branch" | "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache" | "orphan" | "sibling" | "gradle";
+export const CATEGORIES: readonly Category[] = ["worktree", "branch", "scratchpad", "attachment", "tmp", "build", "history", "checkpoint", "pkgcache", "orphan", "sibling", "gradle"];
 
 export interface StorageSenseConfig {
   /** Days of inactivity before an ended agent's clean, merged worktree is removed. */
@@ -32,11 +32,15 @@ export interface StorageSenseConfig {
   cacheMaxMB: number;
   /** Days before a leftover folder in .floq/worktrees that git no longer knows is removed (never with commits that are not on a remote). 0 = never. */
   orphanDays: number;
+  /** Days a linked git worktree beside the project checkouts (wt-*, *-wt-*, markets-*) must sit idle before it is removed, when it is clean and its commits are merged or pushed. 0 = never. */
+  siblingDays: number;
+  /** Days before superseded Gradle cache generations, old daemon folders and old wrapper distributions are removed (the newest of each kind is kept). 0 = never. */
+  gradleDays: number;
   /** Run an extra cleanup when the home's free space drops below this percentage (0 = never). */
   lowSpacePercent: number;
 }
 
-export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 3, historyDays: 60, checkpointDays: 30, cacheMaxMB: 2048, orphanDays: 14, lowSpacePercent: 15 };
+export const DEFAULT_CONFIG: StorageSenseConfig = { worktreeDays: 30, branchDays: 30, scratchpadDays: 7, buildDays: 14, attachmentDays: 60, tmpDays: 3, historyDays: 60, checkpointDays: 30, cacheMaxMB: 2048, orphanDays: 14, siblingDays: 7, gradleDays: 30, lowSpacePercent: 15 };
 
 export type ReasonCode =
   | "eligible"
@@ -56,7 +60,9 @@ export type ReasonCode =
   | "in_use"
   | "under_cap"
   | "unpushed"
-  | "unverifiable";
+  | "unverifiable"
+  | "newest_kept"
+  | "deferred";
 
 export interface Decision<T = unknown> {
   category: Category;
@@ -100,7 +106,7 @@ export interface BranchCandidate {
 }
 
 export interface FsCandidate {
-  category: "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache";
+  category: "scratchpad" | "attachment" | "tmp" | "build" | "history" | "checkpoint" | "pkgcache" | "gradle";
   /** Home-relative path. */
   path: string;
   /** true: a process holds this open or has it as its working directory (or, for a package cache, a package manager is running). false: checked, nobody does. undefined: not checked. Only a verified false lets a stale lock file stop protecting an old entry. */
@@ -116,13 +122,17 @@ export interface FsCandidate {
   bytes: number;
   /** mtime of the entry itself (always known, even when the walk was cut short). */
   topMs?: number;
+  /** The deep walk was skipped or cut short: `newestMs` comes from the entry's own and its top-level entries' times only, and `bytes` is a lower bound or 0 (unknown). Removal then needs a verified "nobody uses it". */
+  approx?: boolean;
+  /** Gradle generations: the newest entry of its family, always kept. */
+  newestOfFamily?: boolean;
   /** Build folders only: holds a valid CACHEDIR.TAG (the standard "safe to delete, can be regenerated" marker). */
   cacheTag?: boolean;
   /** Scratchpads, session history, checkpoints: the owning session (live = running, starting or sleeping). */
   session?: { state: "live" | "ended" | "missing"; lastActiveMs: number | null };
 }
 
-export type Candidate = WorktreeCandidate | BranchCandidate | FsCandidate;
+export type Candidate = WorktreeCandidate | BranchCandidate | FsCandidate | SiblingCandidate;
 
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const ALLOWED_FS: Record<FsCandidate["category"], RegExp> = {
@@ -135,7 +145,16 @@ const ALLOWED_FS: Record<FsCandidate["category"], RegExp> = {
   // A whole checkpoint folder, or one superseded generation file inside it (<id>.g<N>.jsonl / .json).
   checkpoint: new RegExp(`^\\.floq/checkpoints/${UUID}(/[A-Za-z0-9_-]+(\\.snapshot)?(\\.g[1-9][0-9]*)?\\.(jsonl|json))?$`, "i"),
   pkgcache: /^(\.npm\/_cacache|\.npm\/_npx\/[A-Za-z0-9]+|\.cache\/pip)$/,
+  // Generated, re-downloadable Gradle folders: versioned/generation folders under caches/, old daemon folders and old wrapper distributions.
+  gradle: /^\.gradle\/(caches\/(transforms-\d+|jars-\d+|build-cache-\d+|\d+\.\d+(\.\d+)?(-[A-Za-z0-9.]+)?)|daemon\/\d+\.\d+(\.\d+)?(-[A-Za-z0-9.]+)?|wrapper\/dists\/gradle-[A-Za-z0-9.-]+)$/,
 };
+
+/** A linked git worktree directly under .floq/projects, or inside a project folder there, named like a worktree (wt-*, *-wt-*, *-wt, markets-*). */
+const SIBLING_PATH = /^\.floq\/projects\/(?:[^/]+\/)?(?:wt-[^/]+|[^/]+-wt-[^/]+|[^/]+-wt|markets-[^/]+|cockpit-wt-[^/]+)$/;
+export function isSiblingWorktreePath(rel: string): boolean {
+  if (rel.includes("\0") || rel.split("/").some((part) => part === ".." || part === "." || part === "")) return false;
+  return SIBLING_PATH.test(rel);
+}
 const FLOQ_BRANCH = new RegExp(`^floq/(${UUID})$`, "i");
 const WORKTREE_PATH = new RegExp(`^\\.floq/worktrees/${UUID}$`, "i");
 
@@ -158,7 +177,7 @@ function remove<T extends Candidate | OrphanCandidate>(item: T, label: string, d
 }
 
 function threshold(config: StorageSenseConfig, category: Category): number {
-  const value = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB > 0 ? 1 : 0, orphan: config.orphanDays }[category];
+  const value = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB > 0 ? 1 : 0, orphan: config.orphanDays, sibling: config.siblingDays, gradle: config.gradleDays }[category];
   return Number.isFinite(value) && value > 0 ? value * DAY_MS : 0;
 }
 
@@ -201,10 +220,14 @@ export function decideFs(c: FsCandidate, config: StorageSenseConfig, now: number
   if (c.category === "build" && !c.cacheTag) return keep(c, c.path, "protected_path", "No CACHEDIR.TAG marker", false, c.bytes);
   // A scratchpad of an ended or deleted session too large to walk is still judged by when its session (or the folder) was last used;
   // a build folder is judged by its top-level times (the scanner reads them to depth 2), since it is regenerated anyway.
-  if (c.newestMs === null && !(((c.category === "scratchpad" || c.category === "history") && c.session !== undefined) || c.category === "build")) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass", false, c.bytes);
+  if (c.category === "gradle" && c.newestOfFamily) return keep(c, c.path, "newest_kept", "The newest of its kind is kept", false, c.bytes);
+  // A walk that was skipped or cut short is judged by the entry's own and its top-level times, and only once nothing is proven to use it.
+  if (c.approx && c.inUse !== false) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass and not proven unused", false, c.bytes);
+  if (c.newestMs === null && !(((c.category === "scratchpad" || c.category === "history") && c.session !== undefined) || c.category === "build" || c.category === "gradle")) return keep(c, c.path, "walk_incomplete", "Too large to verify in one pass", false, c.bytes);
   if (c.hasLock && c.inUse !== false) return keep(c, c.path, "lock_file", "Contains a lock or pid file", false, c.bytes);
   const idleSince = Math.max(c.newestMs ?? c.topMs ?? now, c.staleGeneration ? 0 : c.session?.lastActiveMs ?? 0);
   if (now - idleSince < limit) return keep(c, c.path, "too_recent", `Used ${days(now - idleSince)} days ago (threshold ${days(limit)})`, false, c.bytes);
+  if (c.category === "gradle") return remove(c, c.path, "Generated Gradle data, not the newest of its kind (re-created on demand)", c.bytes);
   return remove(c, c.path, c.category === "build" ? "Build output (rebuilt on the next build)" : c.category === "history" ? (c.session?.state === "ended" ? "Saved history of an ended session" : "Saved history of a session that no longer exists") : c.category === "checkpoint" ? (c.staleGeneration ? "Superseded checkpoint generation (the newest is kept)" : "Checkpoint of a session that no longer exists") : c.session ? "Scratch data of an ended session" : "Unused", c.bytes);
 }
 
@@ -277,10 +300,53 @@ export function decideOrphan(c: OrphanCandidate, config: StorageSenseConfig, now
   return remove(c, c.path, "Not a working tree any more; every commit is on a remote and the files match the branch", bytes);
 }
 
+/** A linked git worktree beside the project checkouts (not created by Floq's worktree manager). */
+export interface SiblingCandidate {
+  category: "sibling";
+  /** Home-relative path. */
+  path: string;
+  isSymlink: boolean;
+  sameDevice: boolean;
+  /** Its .git is a file (a linked worktree); a primary checkout (.git folder) is never touched. */
+  linked: boolean;
+  /** A Floq workspace, project or live session points at it. */
+  referenced: boolean;
+  /** A process holds files or its working directory there (undefined: not checked). */
+  inUse?: boolean;
+  /** Newest sign of life: folder, top-level entries, last commit. */
+  lastActivityMs: number | null;
+  /** Null when git could not inspect it. */
+  git: { uncommittedFiles: number | null; /** Commits of HEAD that no remote-tracking ref contains. null: unknown. */ unpushed: number | null; /** Commits of HEAD whose patch is not in the base branch. null: no base to compare with. */ unmerged: number | null; /** The main repository this worktree belongs to, relative to the home; null if it cannot be located. */ mainRepo: string | null } | null;
+  bytes?: number;
+}
+
+export function decideSibling(c: SiblingCandidate, config: StorageSenseConfig, now: number): Decision<SiblingCandidate> {
+  const limit = threshold(config, "sibling");
+  const bytes = c.bytes;
+  if (!limit) return keep(c, c.path, "disabled", "Sibling worktree cleanup is off", false, bytes);
+  if (!isSiblingWorktreePath(c.path)) return keep(c, c.path, "protected_path", "Not a worktree location Storage Sense may clean", false, bytes);
+  if (c.isSymlink) return keep(c, c.path, "symlink", "Symbolic links are never followed or removed");
+  if (!c.sameDevice) return keep(c, c.path, "other_device", "On another filesystem", false, bytes);
+  if (!c.linked) return keep(c, c.path, "protected_path", "Not a linked git worktree (primary checkouts are never removed)", false, bytes);
+  if (c.referenced) return keep(c, c.path, "agent_exists", "A Floq project, workspace or agent still uses this folder", false, bytes);
+  if (c.inUse !== false) return keep(c, c.path, "in_use", c.inUse ? "A running process is using it" : "Could not tell whether it is in use", false, bytes);
+  if (!c.git) return keep(c, c.path, "unknown_state", "Git could not inspect this worktree", true, bytes);
+  if (c.lastActivityMs === null) return keep(c, c.path, "unknown_state", "Could not tell when it was last used", false, bytes);
+  if (now - c.lastActivityMs < limit) return keep(c, c.path, "too_recent", `Active ${days(now - c.lastActivityMs)} days ago (threshold ${days(limit)})`, false, bytes);
+  if (c.git.uncommittedFiles === null) return keep(c, c.path, "unknown_state", "Could not check for uncommitted files", true, bytes);
+  if (c.git.uncommittedFiles > 0) return keep(c, c.path, "unsaved_work", `Has unsaved work: ${c.git.uncommittedFiles} uncommitted file(s)`, true, bytes);
+  if (!c.git.mainRepo) return keep(c, c.path, "unverifiable", "Could not locate the repository this worktree belongs to", true, bytes);
+  const pushed = c.git.unpushed === 0, merged = c.git.unmerged === 0;
+  if (c.git.unpushed === null && c.git.unmerged === null) return keep(c, c.path, "unknown_state", "Could not check its commits against the remotes or the base branch", true, bytes);
+  if (!pushed && !merged) return keep(c, c.path, "unpushed", `Has unsaved work: ${c.git.unpushed ?? c.git.unmerged} commit(s) are neither pushed nor merged`, true, bytes);
+  return remove(c, c.path, pushed ? "Clean, every commit is on a remote, and idle" : "Clean, merged into the base branch, and idle", bytes);
+}
+
 export function decide(c: Candidate, config: StorageSenseConfig, now: number): Decision {
   switch (c.category) {
     case "worktree": return decideWorktree(c, config, now);
     case "branch": return decideBranch(c, config, now);
+    case "sibling": return decideSibling(c, config, now);
     default: return decideFs(c, config, now);
   }
 }
@@ -289,7 +355,7 @@ export function planCleanup(candidates: Candidate[], config: StorageSenseConfig,
   return candidates.map((c) => decide(c, config, now));
 }
 
-export interface ReportEntry { category: Category; label: string; action: "removed" | "would-remove" | "kept" | "failed"; reason: ReasonCode | "error"; detail: string; bytes?: number; attention?: boolean }
+export interface ReportEntry { category: Category; label: string; action: "removed" | "would-remove" | "kept" | "failed"; reason: ReasonCode | "error"; detail: string; bytes?: number; /** The size is a lower bound or unknown (not measured in full). */ bytesApprox?: boolean; attention?: boolean }
 export interface StorageSenseReport {
   at: string;
   dryRun: boolean;
@@ -305,7 +371,11 @@ export interface StorageSenseReport {
   /** Per category: what was (or, in a preview, would be) removed, with sizes. Kept even when the entry list is trimmed. */
   byCategory?: Partial<Record<Category, { count: number; bytes: number }>>;
   entries: ReportEntry[];
+  /** Per category: how far the run got. A category the run never reached is "skipped". */
+  progress?: Partial<Record<Category, CategoryProgress>>;
 }
+
+export interface CategoryProgress { status: "done" | "partial" | "skipped" | "off" | "timeout"; scanned: number; removed: number; kept: number; bytes: number; ms: number }
 
 /** Sums removed / would-remove entries per category. */
 export function summarizeByCategory(entries: ReportEntry[]): NonNullable<StorageSenseReport["byCategory"]> {

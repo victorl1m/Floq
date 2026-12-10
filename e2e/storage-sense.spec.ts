@@ -64,10 +64,12 @@ test('a partial biggest-folders measurement says so', async ({ page }) => {
   await expect(page.getByTestId('ss-folders-note')).toContainText('2 folder(s) could not be read');
 });
 
-test('a failed automatic run shows its reason, the history and "no cleanup finished yet"', async ({ page }) => {
+test('a failed automatic run shows its reason as the last result, and the history', async ({ page }) => {
   await open(page, 'light', 'case=error');
   await expect(page.getByTestId('ss-error')).toContainText('not responding');
-  await expect(page.getByTestId('ss-never')).toBeVisible();
+  // the failed run is the last result (never "No automatic cleanup has finished yet" while the history knows better)
+  await expect(page.getByTestId('ss-last-run')).toContainText('failed: Storage Sense stopped after 150 s');
+  await expect(page.getByTestId('ss-never')).toHaveCount(0);
   await expect(page.getByTestId('ss-history')).toContainText('error');
   await page.screenshot({ path: `${ART}/storage-sense-error-light.png`, fullPage: true });
 });
@@ -94,4 +96,53 @@ test('expanded view lists the preview entries', async ({ page }) => {
   await open(page, 'light', 'case=rich&expanded=1');
   await expect(page.getByTestId('ss-entries')).toContainText('Has uncommitted changes');
   await page.screenshot({ path: `${ART}/storage-sense-expanded-light.png`, fullPage: true });
+});
+
+test('a stale "Cleaning…" never shows: an activity older than 15 minutes is ignored and the last run is shown instead', async ({ page }) => {
+  await open(page, 'light', 'case=staleActivity');
+  await expect(page.getByTestId('ss-running')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Preview/ })).toBeEnabled();
+  await expect(page.getByTestId('ss-last')).toContainText('Last cleanup');
+});
+
+test('while a cleaning runs: partial usage rows instead of "Measuring…", per-category progress', async ({ page }) => {
+  await open(page, 'light', 'case=runningCleaning');
+  await expect(page.getByTestId('ss-running')).toHaveText('Cleaning…');
+  await expect(page.getByTestId('ss-usage')).toContainText('Transcripts and agent history');
+  await expect(page.getByTestId('ss-usage')).toContainText('4.3 GB');
+  await expect(page.getByTestId('ss-usage')).not.toContainText('Measuring…');
+  await expect(page.getByTestId('ss-usage-pending')).toHaveCount(2);
+  await expect(page.getByTestId('ss-usage')).toContainText('≥ 4.7 GB · measuring…');
+  const list = page.getByTestId('ss-progress-list');
+  await expect(list.locator('li', { hasText: 'Temp files' })).toContainText('5 removed');
+  await expect(list.locator('li', { hasText: 'Old checkpoints' })).toContainText('2.3 GB');
+  await expect(list).toContainText('Still working on the rest');
+  await page.screenshot({ path: `${ART}/storage-sense-running-light.png`, fullPage: true });
+});
+
+test('a partial run: last result with per-category status (done, partial, timed out, not reached, off) and the low-disk-but-nothing-to-free note', async ({ page }) => {
+  await open(page, 'dark', 'case=partialRun');
+  await expect(page.getByTestId('ss-running')).toHaveCount(0);
+  await expect(page.getByTestId('ss-last')).toContainText('stopped at its time limit');
+  const list = page.getByTestId('ss-progress-list');
+  await expect(list.locator('li[data-status="done"]')).toHaveCount(1);
+  await expect(list.locator('li[data-status="partial"]')).toContainText('Old checkpoints');
+  await expect(list.locator('li[data-status="timeout"]')).toContainText('Sibling git worktrees');
+  await expect(list.locator('li[data-status="timeout"]')).toContainText('timed out');
+  await expect(list.locator('li[data-status="skipped"]')).toContainText('not reached');
+  await expect(list.locator('li[data-status="off"]')).toContainText('Build output');
+  await expect(page.getByTestId('ss-unfixable')).toContainText('nothing of yours');
+  await page.screenshot({ path: `${ART}/storage-sense-partial-run-dark.png`, fullPage: true });
+});
+
+test('with no stored report the history still shows the last finished run instead of "No automatic cleanup has finished yet"', async ({ page }) => {
+  await open(page, 'light', 'case=failedOnly');
+  await expect(page.getByTestId('ss-last-run')).toContainText('stopped at its time limit');
+  await expect(page.getByTestId('ss-never')).toHaveCount(0);
+});
+
+test('the new categories have rules shown', async ({ page }) => {
+  await open(page, 'light', 'case=rich');
+  await expect(page.getByTestId('ss-rules-list').locator('li', { hasText: 'Sibling git worktrees' })).toContainText('idle 7 d');
+  await expect(page.getByTestId('ss-rules-list').locator('li', { hasText: 'Gradle caches' })).toContainText('idle 30 d');
 });

@@ -266,12 +266,12 @@ export interface PluginAttention {
 /** Host API for the bundled `storage-sense` plugin only (other plugins get a refusal): cleanup of what agents leave in awake homes. */
 export interface PluginStorageSense {
   awakeUserIds(): string[];
-  run(userId: string, config: import("../storageSense/plan.js").StorageSenseConfig, options: { dryRun: boolean; trigger: "schedule" | "low-space" | "manual"; budgetMs?: number; hardTimeoutMs?: number }): Promise<import("../storageSense/plan.js").StorageSenseReport | null>;
+  run(userId: string, config: import("../storageSense/plan.js").StorageSenseConfig, options: { dryRun: boolean; trigger: "schedule" | "low-space" | "manual"; budgetMs?: number; hardTimeoutMs?: number; onProgress?: (progress: NonNullable<import("../storageSense/plan.js").StorageSenseReport["progress"]>) => void }): Promise<import("../storageSense/plan.js").StorageSenseReport | null>;
   freePercent(userId: string): Promise<number | null>;
   /** Size and free bytes of the filesystem holding the user's awake home; null while asleep or locked. */
   disk?(userId: string): Promise<{ totalBytes: number; freeBytes: number } | null>;
   /** What takes space in the user's awake home, by category (du, bounded by budgetMs); null while asleep or locked. */
-  measureUsage?(userId: string, budgetMs: number): Promise<import("../storageSense/usage.js").Usage | null>;
+  measureUsage?(userId: string, budgetMs: number, onProgress?: (usage: import("../storageSense/usage.js").Usage) => void): Promise<import("../storageSense/usage.js").Usage | null>;
   /** Sends a notification (category system) to the user. */
   notify(userId: string, note: { title: string; body: string; level: "info" | "warning" | "error" }): Promise<void>;
   /** The biggest folders under the home and /tmp (du, bounded by budgetMs); null while asleep or locked. */

@@ -2,13 +2,16 @@ import { useState } from "react";
 import { IconAlertTriangle, IconClockHour4, IconEye, IconLock, IconRefresh, IconTrash } from "@tabler/icons-react";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, Badge, Button, Checkbox, cn } from "@/plugins/kit";
 
-export interface Entry { category: string; label: string; action: "removed" | "would-remove" | "kept" | "failed"; reason: string; detail: string; bytes?: number; attention?: boolean }
-export interface Report { at: string; dryRun: boolean; trigger: string; durationMs: number; partial: boolean; freedBytes: number; scanned?: number; byCategory?: Record<string, { count: number; bytes: number }>; counts: { removed: number; kept: number; failed: number; attention: number }; entries: Entry[] }
+export interface Entry { category: string; label: string; action: "removed" | "would-remove" | "kept" | "failed"; reason: string; detail: string; bytes?: number; bytesApprox?: boolean; attention?: boolean }
+export interface CategoryProgress { status: "done" | "partial" | "skipped" | "off" | "timeout"; scanned: number; removed: number; kept: number; bytes: number; ms: number }
+export interface Report { at: string; dryRun: boolean; trigger: string; durationMs: number; partial: boolean; freedBytes: number; scanned?: number; byCategory?: Record<string, { count: number; bytes: number }>; counts: { removed: number; kept: number; failed: number; attention: number }; progress?: Record<string, CategoryProgress>; entries: Entry[] }
 export interface UsageItem { key: string; label: string; bytes: number; protected: boolean; partial?: boolean }
+/** A run that claims to be going for longer than this is stale: the panel does not show "Cleaning…" for it. */
+export const ACTIVITY_MAX_MS = 15 * 60_000;
 export interface FolderEntry { label: string; path: string; bytes: number; root: "home" | "tmp" }
 export interface TopFolders { at: number; entries: FolderEntry[]; partial: boolean; unreadable: number; durationMs: number }
 /** The effective per-category thresholds: days idle, or MB for the package-cache cap. 0 = the category is off. */
-export interface Thresholds { worktreeDays: number; branchDays: number; scratchpadDays: number; buildDays: number; attachmentDays: number; tmpDays: number; historyDays: number; checkpointDays: number; cacheMaxMB: number; orphanDays: number; lowSpacePercent: number }
+export interface Thresholds { worktreeDays: number; branchDays: number; scratchpadDays: number; buildDays: number; attachmentDays: number; tmpDays: number; historyDays: number; checkpointDays: number; cacheMaxMB: number; orphanDays: number; siblingDays?: number; gradleDays?: number; lowSpacePercent: number }
 export interface HistoryItem { at: string; trigger: string; dryRun: boolean; status: "ok" | "partial" | "failed" | "error"; durationMs: number; scanned: number; removed: number; failed: number; freedBytes: number; freeBefore: number | null; freeAfter: number | null; error?: string }
 export interface StorageSenseState {
   mode: "off" | "report" | "clean";
@@ -19,25 +22,28 @@ export interface StorageSenseState {
   nextRunAt: number | null;
   report: Report | null;
   analysis: { at: string; report: Report } | null;
-  usage: { at: number; items: UsageItem[]; totalBytes: number } | null;
+  usage: { at: number; items: UsageItem[]; totalBytes: number; /** Categories still being measured (partial results while a measurement runs). */ pending?: string[] } | null;
   config?: Thresholds;
   folders?: TopFolders | null;
   history: HistoryItem[];
   lastError: { at: string; trigger: string; message: string } | null;
-  activity: { kind: "clean" | "preview" | "scan"; trigger: string; startedAt: number } | null;
+  activity: { kind: "clean" | "preview" | "scan"; trigger: string; startedAt: number; progress?: Record<string, CategoryProgress> } | null;
   lowSpace: boolean;
+  /** Low disk, but the last complete run found nothing of this user's to remove. */
+  lowSpaceUnfixable?: boolean;
 }
 
-export const CATEGORY: Record<string, string> = { worktree: "Merged worktrees", branch: "Orphan branches", scratchpad: "Agent scratchpads", build: "Build output", attachment: "Uploaded attachments", tmp: "Temp files", history: "Session history", checkpoint: "Old checkpoints", pkgcache: "Package caches", orphan: "Leftover worktree folders" };
+export const CATEGORY: Record<string, string> = { worktree: "Merged worktrees", branch: "Orphan branches", scratchpad: "Agent scratchpads", build: "Build output", attachment: "Uploaded attachments", tmp: "Temp files", history: "Session history", checkpoint: "Old checkpoints", pkgcache: "Package caches", orphan: "Leftover worktree folders", sibling: "Sibling git worktrees", gradle: "Gradle caches" };
 
 /** The rule of one category as the settings hold it: "idle 30 d", "over 2 GB", or "off". */
 export function rule(key: string, config: Thresholds | undefined): string | null {
   if (!config) return null;
-  const v = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB, orphan: config.orphanDays }[key];
+  const v = { worktree: config.worktreeDays, branch: config.branchDays, scratchpad: config.scratchpadDays, build: config.buildDays, attachment: config.attachmentDays, tmp: config.tmpDays, history: config.historyDays, checkpoint: config.checkpointDays, pkgcache: config.cacheMaxMB, orphan: config.orphanDays, sibling: config.siblingDays, gradle: config.gradleDays }[key];
   if (v === undefined) return null;
   if (!v) return "off";
   return key === "pkgcache" ? `over ${size(v * 1024 * 1024)}` : `idle ${v} d`;
 }
+const STATUS: Record<CategoryProgress["status"], string> = { done: "done", partial: "partial", skipped: "not reached", off: "off", timeout: "timed out" };
 const MODE: Record<StorageSenseState["mode"], string> = { off: "Off", report: "Report only", clean: "Cleaning automatically" };
 const TRIGGER: Record<string, string> = { schedule: "Daily run", "low-space": "Low-space run", manual: "Manual" };
 
@@ -97,10 +103,14 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
   const [confirm, setConfirm] = useState(false);
   const picked = rec.filter((r) => !unticked.has(r.key));
   const total = picked.reduce((s, r) => s + r.bytes, 0);
-  const running = busy !== null || state.activity !== null;
+  const activity = state.activity && now - state.activity.startedAt < ACTIVITY_MAX_MS ? state.activity : null;
+  const running = busy !== null || activity !== null;
+  const lastRun = state.history.find((h) => !h.dryRun) ?? null;
+  const progress = (running ? activity?.progress : undefined) ?? state.report?.progress ?? state.analysis?.report.progress;
   const usedPct = state.disk ? Math.round(((state.disk.totalBytes - state.disk.freeBytes) / state.disk.totalBytes) * 1000) / 10 : state.freePercent !== null ? Math.round((100 - state.freePercent) * 10) / 10 : null;
   const usage = state.usage?.items ?? [];
   const maxUsage = Math.max(1, ...usage.map((u) => u.bytes));
+  const pending = new Set(running ? state.usage?.pending ?? [] : []);
   const last = state.report;
   const analysisReport = state.analysis?.report;
   const history = expanded ? state.history : state.history.slice(0, 4);
@@ -111,7 +121,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
           <div className="flex items-center gap-2 text-sm font-medium text-foreground">Storage
-            {running ? <Badge variant="secondary" data-testid="ss-running">{state.activity?.kind === "clean" || busy === "clean" ? "Cleaning…" : "Scanning…"}</Badge>
+            {running ? <Badge variant="secondary" data-testid="ss-running">{activity?.kind === "clean" || busy === "clean" ? "Cleaning…" : "Scanning…"}</Badge>
               : state.lastError ? <Badge variant="destructive">Last run failed</Badge>
               : state.lowSpace ? <Badge variant="destructive">Low space</Badge> : null}
           </div>
@@ -129,6 +139,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
         </Section>
       )}
 
+      {state.lowSpace && state.lowSpaceUnfixable && <p className="rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground" data-testid="ss-unfixable">The disk is low, but Storage Sense found nothing of yours it may remove. The space is held by other users of this disk or by data it never touches (projects, Artifacts).</p>}
       {!state.awake && <p className="flex items-center gap-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 text-xs text-muted-foreground" data-testid="ss-asleep"><IconLock size={14} />Your workspace is asleep or locked, so nothing can be measured or cleaned now. {state.usage ? "Showing the last known sizes." : "Sizes appear once it is awake."}</p>}
       {state.lastError && (
         <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-2 text-xs text-destructive" data-testid="ss-error">
@@ -144,7 +155,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
               <li key={u.key} className="text-[13px]">
                 <div className="flex items-center justify-between gap-2">
                   <span className="flex min-w-0 items-center gap-1.5"><span className="truncate">{u.label}</span>{u.protected && <span title="Storage Sense never removes this" aria-label="Never removed"><IconLock size={11} className="text-muted-foreground" /></span>}</span>
-                  <span className="tabular-nums text-muted-foreground">{u.partial ? "≥ " : ""}{size(u.bytes)}</span>
+                  <span className="tabular-nums text-muted-foreground" data-testid={pending.has(u.key) ? "ss-usage-pending" : undefined}>{pending.has(u.key) ? (u.bytes > 0 ? `≥ ${size(u.bytes)} · measuring…` : "measuring…") : `${u.partial ? "≥ " : ""}${size(u.bytes)}`}</span>
                 </div>
                 <div className="mt-0.5 h-1 overflow-hidden rounded-full bg-muted"><div className={cn("h-full rounded-full", u.protected ? "bg-muted-foreground/40" : "bg-primary/70")} style={{ width: `${Math.max(2, (u.bytes / maxUsage) * 100)}%` }} /></div>
               </li>
@@ -171,6 +182,21 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
           </>
         )}
       </Section>
+
+      {progress && Object.keys(progress).length > 0 && (
+        <Section title={running && activity?.progress ? "Progress" : "Last run by category"} id="ss-progress">
+          <ul className="divide-y divide-border rounded-md border border-border text-[13px]" data-testid="ss-progress-list">
+            {Object.keys(CATEGORY).filter((k) => progress[k]).map((k) => (
+              <li key={k} className="flex items-center gap-2 px-2.5 py-1.5" data-status={progress[k].status}>
+                <span className="min-w-0 flex-1 truncate">{CATEGORY[k]}</span>
+                <span className="tabular-nums text-xs text-muted-foreground">{progress[k].status === "off" ? "" : `${progress[k].removed} removed · ${progress[k].kept} kept${progress[k].bytes ? ` · ${size(progress[k].bytes)}` : ""}`}</span>
+                <Badge variant={progress[k].status === "timeout" ? "destructive" : progress[k].status === "done" ? "outline" : "secondary"}>{STATUS[progress[k].status]}</Badge>
+              </li>
+            ))}
+            {running && activity?.progress && Object.keys(activity.progress).length < Object.keys(CATEGORY).length && <li className="px-2.5 py-1.5 text-xs text-muted-foreground">Still working on the rest…</li>}
+          </ul>
+        </Section>
+      )}
 
       <Section title="Can be reclaimed" id="ss-reclaim" aside={analysisReport ? <span className="text-xs text-muted-foreground">preview {ago(Date.parse(analysisReport.at), now)}</span> : undefined}>
         {!analysisReport ? <p className="text-sm text-muted-foreground">{running ? "Looking for what is safe to remove…" : "Press Preview to see what Storage Sense could remove. Nothing is deleted by a preview."}</p>
@@ -200,7 +226,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
               <li key={e.category + e.label} className="flex items-start gap-2 px-2.5 py-1.5 text-[13px]">
                 <IconAlertTriangle size={14} className="mt-0.5 shrink-0 text-destructive" />
                 <div className="min-w-0 flex-1"><div className="truncate font-mono text-xs" title={e.label}>{e.label}</div><div className="text-muted-foreground">{e.detail}</div></div>
-                <span className="text-xs tabular-nums text-muted-foreground">{e.bytes ? size(e.bytes) : ""}</span>
+                <span className="text-xs tabular-nums text-muted-foreground">{e.bytes ? `${e.bytesApprox ? "≥ " : ""}${size(e.bytes)}` : e.bytesApprox ? "size unknown" : ""}</span>
               </li>
             ))}
           </ul>
@@ -228,6 +254,10 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
             Last cleanup {ago(Date.parse(last.at), now)} ({TRIGGER[last.trigger]?.toLowerCase() ?? last.trigger}): {last.counts.removed === 0 && last.counts.failed === 0 ? "nothing needed removing" : <>{last.dryRun ? "could remove" : "removed"} <b>{last.counts.removed}</b> item{last.counts.removed === 1 ? "" : "s"}{last.freedBytes ? <>, freed <b>{size(last.freedBytes)}</b></> : null}</>}
             {last.counts.failed ? `, ${last.counts.failed} failed` : ""}{last.partial ? " · stopped at its time limit, continues next run" : ""}
           </p>
+        ) : lastRun ? (
+          <p className={cn("text-sm", lastRun.status === "error" && "text-destructive")} data-testid="ss-last-run">
+            Last run {ago(Date.parse(lastRun.at), now)} ({TRIGGER[lastRun.trigger]?.toLowerCase() ?? lastRun.trigger}): {lastRun.status === "error" ? `failed: ${lastRun.error ?? "unknown error"}` : `${lastRun.status === "partial" ? "stopped at its time limit; " : ""}removed ${lastRun.removed} item${lastRun.removed === 1 ? "" : "s"}${lastRun.freedBytes ? `, freed ${size(lastRun.freedBytes)}` : ""}`}
+          </p>
         ) : <p className="flex items-center gap-1.5 text-sm text-muted-foreground" data-testid="ss-never"><IconClockHour4 size={14} />No automatic cleanup has finished yet.</p>}
       </Section>
 
@@ -252,7 +282,7 @@ export function StorageSenseView({ state, busy, expanded = false, onScan, onClea
               <li key={e.category + e.label} className="flex items-start gap-3 px-2.5 py-1.5 text-[13px]">
                 <Badge variant={e.attention ? "destructive" : e.action === "kept" ? "secondary" : "outline"}>{e.action === "would-remove" ? "would remove" : e.action}</Badge>
                 <div className="min-w-0 flex-1"><div className="truncate font-mono text-xs">{e.label}</div><div className="text-muted-foreground">{e.detail}</div></div>
-                <span className="text-xs text-muted-foreground">{e.bytes ? size(e.bytes) : ""}</span>
+                <span className="text-xs text-muted-foreground">{e.bytes ? `${e.bytesApprox ? "≥ " : ""}${size(e.bytes)}` : e.bytesApprox ? "size unknown" : ""}</span>
               </li>
             ))}
           </ul>

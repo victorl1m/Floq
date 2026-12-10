@@ -8,7 +8,7 @@ function days(v: unknown, dflt: number, max = 3650): number {
   return Math.min(Math.max(Math.floor(v), 0), max);
 }
 
-const CATEGORY_KEY: Record<Category, keyof StorageSenseConfig> = { worktree: "worktreeDays", branch: "branchDays", scratchpad: "scratchpadDays", build: "buildDays", attachment: "attachmentDays", tmp: "tmpDays", history: "historyDays", checkpoint: "checkpointDays", pkgcache: "cacheMaxMB", orphan: "orphanDays" };
+export const CATEGORY_KEY: Record<Category, keyof StorageSenseConfig> = { worktree: "worktreeDays", branch: "branchDays", scratchpad: "scratchpadDays", build: "buildDays", attachment: "attachmentDays", tmp: "tmpDays", history: "historyDays", checkpoint: "checkpointDays", pkgcache: "cacheMaxMB", orphan: "orphanDays", sibling: "siblingDays", gradle: "gradleDays" };
 
 /** The config with every category outside `only` switched off (0 days). A category that is already off stays off. */
 export function restrictConfig(config: StorageSenseConfig, only: readonly string[] | undefined): StorageSenseConfig {
@@ -40,6 +40,8 @@ export function effectiveConfig(settings: Record<string, unknown>): { mode: Mode
       checkpointDays: days(settings.checkpointDays, DEFAULT_CONFIG.checkpointDays),
       cacheMaxMB: days(settings.cacheMaxMB, DEFAULT_CONFIG.cacheMaxMB, 10_000_000),
       orphanDays: days(settings.orphanDays, DEFAULT_CONFIG.orphanDays),
+      siblingDays: days(settings.siblingDays, DEFAULT_CONFIG.siblingDays),
+      gradleDays: days(settings.gradleDays, DEFAULT_CONFIG.gradleDays),
       lowSpacePercent: days(settings.lowSpacePercent, DEFAULT_CONFIG.lowSpacePercent, 90),
     },
   };
@@ -49,10 +51,18 @@ export function effectiveConfig(settings: Record<string, unknown>): { mode: Mode
  * Which trigger (if any) is due: a daily run, or an extra run when free space is below the threshold (at most hourly, so a full
  * disk that cleanup cannot fix does not make it loop). Like Windows Storage Sense, whose cadence is "daily" or "when disk space is low".
  */
-export function dueTrigger(input: { now: number; lastRunAt: number | null; freePercent: number | null; lowSpacePercent: number; /** Last start of an automatic run, successful or not: a failing run is retried at most hourly. */ lastAttemptAt?: number | null }): "schedule" | "low-space" | null {
+export function dueTrigger(input: { now: number; lastRunAt: number | null; freePercent: number | null; lowSpacePercent: number; /** Last start of an automatic run, successful or not: a failing run is retried at most hourly. */ lastAttemptAt?: number | null; /** The last finished cleaning run: when it was complete and found nothing to remove, a low disk is not something this user can fix, so low-space does not rerun until the daily run. */ last?: LastRunSummary | null }): "schedule" | "low-space" | null {
   if (input.lastAttemptAt != null && input.now - input.lastAttemptAt < HOUR_MS) return null;
   const since = input.lastRunAt === null ? Infinity : input.now - input.lastRunAt;
   if (since >= DAY_MS) return "schedule";
-  if (input.lowSpacePercent > 0 && input.freePercent !== null && input.freePercent < input.lowSpacePercent && since >= HOUR_MS) return "low-space";
+  if (input.lowSpacePercent > 0 && input.freePercent !== null && input.freePercent < input.lowSpacePercent && since >= HOUR_MS && !nothingReclaimable(input.last)) return "low-space";
   return null;
+}
+
+/** What the scheduler needs to remember about the last finished cleaning run. */
+export interface LastRunSummary { at: number; partial: boolean; removed: number; failed: number }
+
+/** A complete run that removed nothing and failed at nothing: the user's own reclaimable set is empty (the host disk may still be full, shared with others). */
+export function nothingReclaimable(last: LastRunSummary | null | undefined): boolean {
+  return Boolean(last && !last.partial && last.removed === 0 && last.failed === 0);
 }
