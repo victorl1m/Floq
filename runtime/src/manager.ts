@@ -22,7 +22,7 @@ import { DisplayAllocator, displayEnv } from "./display.js";
 import { artifactsGuidance, artifactsRel, ensureArtifactsDir } from "./artifacts.js";
 import { buildSessionEnv, detectVersion, forcedSessionEnv, withUserBin, mkcertEnv, getProviderDefinition, resolveModel } from "./providers.js";
 import { CodexModelCatalog, fetchCodexModelList } from "./codexModels.js";
-import { invalidModelMessage, judgeModel, modelAction, modelWarning, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel, type ModelVerdict } from "./modelCatalog.js";
+import { invalidModelMessage, isDefaultModel, judgeModel, modelAction, modelWarning, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel, type ModelVerdict } from "./modelCatalog.js";
 import { Session } from "./session.js";
 import { CheckpointScheduler, checkpointTranscript, sweepCheckpoints, findCodexRolloutPath, readCheckpointText, restoreFromCheckpoint as restoreCheckpointFile } from "./checkpoints.js";
 import { buildResumeSummary } from "./resumeSummary.js";
@@ -406,6 +406,8 @@ export class SessionManager {
   /** What opencode / antigravity actually run, from the provider's own record, per live session (not persisted: re-detected after a restart). */
   private readonly actualModels = new Map<string, { requested: string; actual: string; mismatch: boolean; warning: string | null }>();
   private readonly modelWatchers = new Map<string, NodeJS.Timeout>();
+  /** Distinct actual models already announced per session; survives watcher restarts so a resume does not repeat the warning. */
+  private readonly modelWarned = new Map<string, Set<string>>();
   private readonly specKitTasks = new Map<string, Promise<void>>();
   private readonly capacityReservations = new CapacityReservations();
   private readonly lifecycle = new ClosingGate();
@@ -596,8 +598,8 @@ export class SessionManager {
    */
   private watchActualModel(row: { id: string; user_id: string; provider: string; model: string | null; title?: string | null }, handle: ShardHandle): void {
     this.stopModelWatch(row.id);
-    const requested = row.model;
-    if (!requested || (row.provider !== "opencode" && row.provider !== "antigravity")) return;
+    const requested = row.model as string;
+    if (isDefaultModel(requested) || (row.provider !== "opencode" && row.provider !== "antigravity")) return;
     const startedAt = Date.now();
     let busy = false;
     const tick = async (): Promise<void> => {
@@ -607,10 +609,15 @@ export class SessionManager {
       try {
         const verdict = await this.detectModel(row, requested, handle, startedAt);
         if (!verdict) return;
-        const known = this.actualModels.get(row.id);
-        const warning = verdict.mismatch ? modelWarning(requested, verdict) : null;
+                const warning = verdict.mismatch ? modelWarning(requested, verdict) : null;
         this.actualModels.set(row.id, { requested, actual: verdict.actual, mismatch: verdict.mismatch, warning });
-        if (!verdict.mismatch || known?.actual === verdict.actual && known.mismatch) return;
+        // A verdict is final: stop polling so nothing repeats (the provider's record does not change within a session start).
+        this.stopModelWatch(row.id);
+        if (!verdict.mismatch) return;
+        const warned = this.modelWarned.get(row.id) ?? new Set<string>();
+        this.modelWarned.set(row.id, warned);
+        if (warned.has(verdict.actualId)) return;
+        warned.add(verdict.actualId);
         log.warn("session.model_mismatch", { sessionId: row.id, provider: row.provider, requested, actual: verdict.actual });
         const override = (await this.pool.query("SELECT fallback_override FROM agent_sessions WHERE id = $1", [row.id])).rows[0]?.fallback_override as { mode?: string } | null | undefined;
         const pause = modelAction(verdict, override?.mode) === "pause";

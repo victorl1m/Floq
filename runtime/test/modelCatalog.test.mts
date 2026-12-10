@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CliModelCatalog, invalidModelMessage, judgeModel, modelAction, opencodeModelFromRows, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel } from "../src/modelCatalog.ts";
+import { CliModelCatalog, invalidModelMessage, isDefaultModel, judgeModel, modelAction, opencodeModelFromRows, parseAgyLog, parseAgyModels, parseOpencodeModels, readOpencodeModel } from "../src/modelCatalog.ts";
 import { loadConfig } from "../src/config.ts";
 import { resolveModel } from "../src/providers.ts";
 
@@ -64,7 +64,7 @@ test("opencode: the model in the newest message record is the one actually used"
   assert.equal(opencodeModelFromRows(rows), "google/gemini-3-pro-image");
   assert.equal(opencodeModelFromRows(["not json"]), null);
   const verdict = judgeModel("opencode", "google/gemini-4-argon", "google/gemini-3-pro-image", []);
-  assert.deepEqual(verdict, { actual: "google/gemini-3-pro-image", mismatch: true });
+  assert.deepEqual(verdict, { actual: "google/gemini-3-pro-image", actualId: "google/gemini-3-pro-image", mismatch: true });
   assert.equal(judgeModel("opencode", "google/gemini-4-hydrogen", "google/gemini-4-hydrogen", [])?.mismatch, false);
   assert.equal(judgeModel("opencode", null, "google/gemini-4-hydrogen", []), null);
 });
@@ -90,7 +90,7 @@ test("antigravity: the log shows a rejected id and the label that runs instead",
   const parsed = parseAgyLog(logText, "gemini-4-argon");
   assert.deepEqual(parsed, { label: "Orchestrator (Neon)", rejected: true });
   const catalog = parseAgyModels(AGY_OUT);
-  assert.deepEqual(judgeModel("antigravity", "gemini-4-argon", parsed, catalog), { actual: "Orchestrator (Neon)", mismatch: true });
+  assert.deepEqual(judgeModel("antigravity", "gemini-4-argon", parsed, catalog), { actual: "Orchestrator (Neon)", actualId: "gemini-pro-orchestrator-neon", mismatch: true });
   const ok = parseAgyLog('Propagating selected model override to backend: label="Gemini 4 Hydrogen (XHigh)"', "gemini-4-hydrogen-xhigh");
   assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", ok, catalog)?.mismatch, false);
   assert.equal(judgeModel("antigravity", "gemini-4-neon-high", ok, catalog)?.mismatch, true);
@@ -103,4 +103,53 @@ test("--fallback pause stops a session whose model is unavailable; otherwise it 
   assert.equal(modelAction(bad, null), "warn");
   assert.equal(modelAction({ actual: "a", mismatch: false }, "pause"), "ok");
   assert.equal(modelAction(null, "pause"), "ok");
+});
+
+const AGY = parseAgyModels(AGY_OUT);
+const agyLog = (label: string | null, rejected = false) => ({ label, rejected });
+
+test("agy label vs requested id resolves through the catalog: no warning", () => {
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("Gemini 4 Hydrogen (XHigh)"), AGY)?.mismatch, false);
+  assert.equal(judgeModel("antigravity", "GEMINI-4-HYDROGEN-XHIGH", agyLog("gemini 4 hydrogen (xhigh)"), AGY)?.mismatch, false);
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("gemini-4-hydrogen-xhigh"), AGY)?.mismatch, false);
+});
+
+test("agy real swap is one mismatch with a stable actualId", () => {
+  const v = judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("Gemini 4 Neon (High)"), AGY);
+  assert.equal(v?.mismatch, true);
+  assert.equal(v?.actualId, "gemini-4-neon-high");
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("Gemini 4 Neon (High)"), AGY)?.actualId, v?.actualId);
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog(null, true), AGY)?.mismatch, true);
+});
+
+test("unknown label or empty record gives no verdict; default model never warns", () => {
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("Some Unlisted Label"), AGY), null);
+  assert.equal(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog(null), AGY), null);
+  assert.equal(judgeModel("antigravity", "default", agyLog("Gemini 4 Neon (High)"), AGY), null);
+  assert.equal(judgeModel("opencode", "default", "google/gemini-4-neon", []), null);
+  assert.equal(judgeModel("opencode", null, "google/gemini-4-neon", []), null);
+  assert.equal(judgeModel("opencode", "google/x", null, []), null);
+  assert.equal(isDefaultModel("Default"), true);
+  assert.equal(isDefaultModel("google/x"), false);
+});
+
+test("opencode provider/model forms compare case-insensitively, bare ids match any provider", () => {
+  const cat = parseOpencodeModels(OPENCODE_OUT);
+  assert.equal(opencodeModelFromRows([JSON.stringify({ model: { providerID: "google", modelID: "gemini-4-hydrogen" } })]), "google/gemini-4-hydrogen");
+  assert.equal(judgeModel("opencode", "google/gemini-4-hydrogen", "google/gemini-4-hydrogen", cat)?.mismatch, false);
+  assert.equal(judgeModel("opencode", "Google/Gemini-4-Hydrogen", "google/gemini-4-hydrogen", cat)?.mismatch, false);
+  assert.equal(judgeModel("opencode", "gemini-4-hydrogen", "google/gemini-4-hydrogen", cat)?.mismatch, false);
+  assert.equal(judgeModel("opencode", "google/gemini-4-hydrogen", "google/gemini-4-neon", cat)?.mismatch, true);
+  assert.equal(judgeModel("opencode", "google/gemini-4-hydrogen", "opencode/big-pickle", cat)?.mismatch, true);
+});
+
+test("repeated polls of the same swap yield one notification (modelAction stays pause/warn, dedupe key is actualId)", () => {
+  const warned = new Set<string>();
+  let notifications = 0;
+  for (let i = 0; i < 5; i++) {
+    const v = judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog(i % 2 ? "Gemini 4 Neon (High)" : "gemini-4-neon-high"), AGY)!;
+    if (v.mismatch && !warned.has(v.actualId)) { warned.add(v.actualId); notifications++; }
+  }
+  assert.equal(notifications, 1);
+  assert.equal(modelAction(judgeModel("antigravity", "gemini-4-hydrogen-xhigh", agyLog("Gemini 4 Hydrogen (XHigh)"), AGY), "pause"), "ok");
 });

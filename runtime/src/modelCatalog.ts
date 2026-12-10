@@ -118,24 +118,68 @@ export function parseAgyLog(text: string, requestedId: string): AgyLogModel {
 }
 
 export interface ModelVerdict {
-  /** What the provider actually runs (opencode provider/model, or an agy label). */
+  /** What the provider actually runs, as the provider recorded it (opencode provider/model, or an agy label). */
   actual: string;
-  /** True when it differs from the requested model. */
+  /** Canonical id of the actual model (catalog id when resolvable), lowercase; the key for per-model dedupe. */
+  actualId: string;
+  /** True when it resolves to a different model than the requested one. */
   mismatch: boolean;
 }
 
-/** Compare the requested id with the provider's own record. Null requested (CLI default) never mismatches. */
+/** No explicit model (CLI default): nothing to compare against. */
+export function isDefaultModel(requested: string | null | undefined): boolean {
+  const r = (requested ?? "").trim().toLowerCase();
+  return r === "" || r === "default";
+}
+
+/** Map an id or a display label to the catalog id (case-insensitive, both directions). Null when it is neither. */
+export function resolveCatalogId(value: string, catalog: ModelEntry[]): string | null {
+  const v = value.trim().toLowerCase();
+  if (!v) return null;
+  const hit = catalog.find((m) => m.id.toLowerCase() === v) ?? catalog.find((m) => m.label.trim().toLowerCase() === v);
+  return hit ? hit.id.toLowerCase() : null;
+}
+
+/** Canonical id: the catalog id for a known id or label; otherwise the value itself when it looks like an id (no spaces); null when it is an unknown label. */
+function canonicalId(value: string, catalog: ModelEntry[]): string | null {
+  const known = resolveCatalogId(value, catalog);
+  if (known) return known;
+  const v = value.trim().toLowerCase();
+  return v && !/\s/.test(v) ? v : null;
+}
+
+/** opencode ids are provider/model; a bare requested model matches any provider's record of it. */
+function sameOpencodeModel(requested: string, actual: string): boolean {
+  const r = requested.trim().toLowerCase();
+  const a = actual.trim().toLowerCase();
+  if (r === a) return true;
+  if (!r.includes("/")) return a.endsWith("/" + r);
+  if (!a.includes("/")) return r.endsWith("/" + a);
+  return false;
+}
+
+/**
+ * Compare the requested model with the provider's own record after normalising both through the catalog. A verdict is only
+ * returned when the actual model is known; it is a mismatch only when it resolves to a different id. Unknown or unparseable
+ * records give null (no warning), and a default (no explicit) model never mismatches.
+ */
 export function judgeModel(provider: "opencode" | "antigravity", requested: string | null, actual: string | AgyLogModel | null, catalog: ModelEntry[]): ModelVerdict | null {
-  if (!requested || !actual) return null;
+  if (isDefaultModel(requested) || !actual) return null;
+  const want = requested as string;
   if (provider === "opencode") {
-    const a = actual as string;
-    return { actual: a, mismatch: a !== requested };
+    const a = String(actual).trim();
+    if (!a) return null;
+    const wantId = resolveCatalogId(want, catalog) ?? want;
+    const actualId = resolveCatalogId(a, catalog) ?? a.toLowerCase();
+    return { actual: a, actualId, mismatch: !sameOpencodeModel(wantId, actualId) };
   }
   const log = actual as AgyLogModel;
-  const wanted = catalog.find((m) => m.id === requested)?.label ?? null;
-  if (log.rejected) return { actual: log.label ?? "another model", mismatch: true };
+  const wantId = canonicalId(want, catalog);
+  if (log.rejected) return { actual: log.label ?? "another model", actualId: log.label ? (canonicalId(log.label, catalog) ?? log.label.toLowerCase()) : "rejected", mismatch: true };
   if (!log.label) return null;
-  return { actual: log.label, mismatch: wanted !== null && wanted.toLowerCase() !== log.label.toLowerCase() };
+  const actualId = canonicalId(log.label, catalog);
+  if (!actualId || !wantId) return null; // a label the catalog does not know: cannot tell, do not warn
+  return { actual: log.label, actualId, mismatch: actualId !== wantId };
 }
 
 /** What to do when the provider's record is known: nothing, warn loudly, or (--fallback pause) stop the session. */
