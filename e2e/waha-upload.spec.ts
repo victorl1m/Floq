@@ -91,8 +91,8 @@ test('over the limit: a 101 MB video and a 2.1 GB document are refused with the 
   expect(server.stored).toHaveLength(0);
   // a document well over the old 3.5 MB limit and over 100 MB is fine
   await attach(page, sparse('contrato.pdf', 150 * MB));
-  await expect(page.locator('.wa-att-chip')).toContainText('contrato.pdf');
-  await expect(page.locator('.wa-att-chip')).toContainText('150.0 MB');
+  await expect(page.locator('.wa-att-chip .wa-att-sel')).toHaveAttribute('title', 'contrato.pdf');
+  await expect(page.locator('.wa-prev-doc')).toContainText('150.0 MB');
 });
 
 test('cancel during an upload aborts the transfer and leaves nothing behind', async ({ page }) => {
@@ -143,7 +143,7 @@ test('several files: strip, switching the large preview, count on Send, one mess
   await page.getByRole('button', { name: 'Show orcamento.pdf' }).click();
   await expect(page.locator('.wa-prev')).toHaveAttribute('aria-label', 'Preview of orcamento.pdf');
   await expect(page.locator('.wa-prev-doc')).toContainText('orcamento.pdf');
-  await expect(page.locator('.wa-att[data-active]')).toContainText('orcamento.pdf');
+  await expect(page.locator('.wa-att[data-active] .wa-att-sel')).toHaveAttribute('title', 'orcamento.pdf');
   await expect(page.locator('.wa-att[data-state=done]')).toHaveCount(3);
   await expect(action(page)).toHaveAccessibleName('Send 3 files');
   await expect(page.locator('.wa-count')).toHaveText('3');
@@ -257,3 +257,74 @@ for (const theme of ['light', 'dark']) {
     });
   });
 }
+
+test('document preview: compact card with file info, one progress, tile ring and remove not clipped; Delete removes; screenshots', async ({ page }) => {
+  for (const theme of ['light', 'dark']) {
+    await open(page, { rate: 2 * MB, theme });
+    await attach(page, sparse('cockpit-0.1.1-com-um-nome-muito-comprido-para-testar.apk', Math.round(14.5 * MB)));
+    const prev = page.locator('.wa-prev');
+    await expect(prev.locator('.wa-prev-doc')).toContainText('14.5 MB');
+    await expect(prev.locator('.wa-prev-doc')).toContainText('Document · 14.5 MB · APK');
+    await expect(prev.locator('.wa-ftype')).toContainText('APK');
+    await expect.poll(async () => Number(await prev.locator('[role=progressbar]').getAttribute('aria-valuenow')), { timeout: 15_000 }).toBeGreaterThan(5);
+    // no giant empty box, no blur layer, a single progress bar and a single "Uploading" text in the preview
+    expect((await prev.boundingBox())!.height).toBeLessThan(230);
+    await expect(prev.locator('[role=progressbar]')).toHaveCount(1);
+    await expect(prev.getByText(/Uploading/)).toHaveCount(1);
+    await expect(prev.getByText(/of 14\.5 MB/)).toBeVisible();
+    expect(await prev.evaluate((el) => [...el.querySelectorAll('*')].some((e) => getComputedStyle(e).backdropFilter !== 'none' && getComputedStyle(e).backdropFilter !== ''))).toBe(false);
+    // the long name is middle-ellipsised: it fits its card, and the extension stays visible
+    const mid = await prev.locator('.wa-mid').evaluate((el) => { const t = el.querySelector('.wa-mid-t')!.getBoundingClientRect(), p = el.parentElement!.getBoundingClientRect(); return { tail: el.querySelector('.wa-mid-t')!.textContent, inside: t.right <= p.right + 0.5 }; });
+    expect(mid.tail).toMatch(/\.apk$/);
+    expect(mid.inside).toBe(true);
+    // selected tile: ring inside, remove button fully inside the tile, progress bar not clipped
+    const tile = page.locator('.wa-att');
+    await tile.hover();
+    const geo = await tile.evaluate((el) => {
+      const t = el.getBoundingClientRect(), r = (s: string) => el.querySelector(s)!.getBoundingClientRect(), x = r('.wa-att-x'), b = r('.wa-att-bar');
+      const inside = (o: DOMRect) => o.left >= t.left && o.right <= t.right && o.top >= t.top && o.bottom <= t.bottom;
+      return { x: inside(x), bar: inside(b), ring: getComputedStyle(el, '::after').opacity, w: t.width, h: t.height, addW: document.querySelector('.wa-att-add')!.getBoundingClientRect().width };
+    });
+    expect(geo).toMatchObject({ x: true, bar: true, ring: '1', w: 64, h: 64, addW: 64 });
+    await page.screenshot({ path: path.join(shots, `waha-tray-${theme}-uploading.png`), clip: (await page.locator('.wa-composer').boundingBox())! });
+    // keyboard: the tile is focusable and Delete removes it (and aborts the upload)
+    await page.getByRole('button', { name: /^Show cockpit/ }).focus();
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.wa-att')).toHaveCount(0);
+    await expect.poll(() => server.aborted).toBe(1);
+    await server.close();
+  }
+});
+
+test('error state: message with Retry and Remove inside the preview, tile marked; screenshots', async ({ page }) => {
+  for (const theme of ['light', 'dark']) {
+    await open(page, { theme });
+    server.failNext = true;
+    await attach(page, [{ name: 'orcamento-festa.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(120_000, 1) }]);
+    const err = page.locator('.wa-prev-error');
+    await expect(err).toContainText('too big');
+    await expect(err.getByRole('button', { name: 'Retry' })).toBeVisible();
+    await expect(page.locator('.wa-prev [role=progressbar]')).toHaveCount(0);
+    expect((await page.locator('.wa-prev').boundingBox())!.height).toBeLessThan(230);
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: path.join(shots, `waha-tray-${theme}-error.png`), clip: (await page.locator('.wa-composer').boundingBox())! });
+    await server.close();
+  }
+});
+
+test('photo preview keeps the large media with a done state and no status row; screenshots', async ({ page }) => {
+  for (const theme of ['light', 'dark']) {
+    await open(page, { theme });
+    await attach(page, [{ name: 'bolo.png', mimeType: 'image/png', buffer: PNG }, { name: 'orcamento.pdf', mimeType: 'application/pdf', buffer: Buffer.alloc(5000, 1) }]);
+    await expect(page.locator('.wa-att[data-state=done]')).toHaveCount(2);
+    await page.getByRole('button', { name: 'Show bolo.png' }).click();
+    await expect(page.locator('.wa-prev-media img')).toBeVisible();
+    await expect(page.locator('.wa-prev-state')).toHaveCount(0);
+    expect((await page.locator('.wa-prev-media').boundingBox())!.height).toBeGreaterThan(140);
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: path.join(shots, `waha-tray-${theme}-photo.png`), clip: (await page.locator('.wa-composer').boundingBox())! });
+    await page.getByRole('button', { name: 'Show orcamento.pdf' }).click();
+    await page.screenshot({ path: path.join(shots, `waha-tray-${theme}-document.png`), clip: (await page.locator('.wa-composer').boundingBox())! });
+    await server.close();
+  }
+});

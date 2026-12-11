@@ -155,14 +155,17 @@ for (const theme of ['light', 'dark']) {
       ]);
       await expect(page.locator('.wa-att')).toHaveCount(2);
       await expect(page.locator('.wa-att img')).toHaveCount(1);
-      await expect(page.locator('.wa-att-chip')).toContainText('orcamento-festa-40-canecas.pdf');
-      await expect(page.locator('.wa-att-chip')).toContainText('117 KB');
-      // The file card's remove button sits on its corner: it never covers the name, and it is not clipped by the tray.
+      await expect(page.locator('.wa-att-chip .wa-att-sel')).toHaveAttribute('title', 'orcamento-festa-40-canecas.pdf');
+      await expect(page.locator('.wa-att-chip')).toContainText('PDF');
+      await page.getByRole('button', { name: 'Show orcamento-festa-40-canecas.pdf' }).click();
+      await expect(page.locator('.wa-prev-doc')).toContainText('117 KB');
+      // The remove button sits fully inside its (compact) tile on hover/focus: not clipped by the tile, the strip or the tray.
+      await page.locator('.wa-att-chip').hover();
       const overlap = await page.locator('.wa-att-chip').evaluate((chip) => {
-        const name = chip.querySelector('.wa-att-meta b')!.getBoundingClientRect(), x = chip.querySelector('.wa-att-x')!.getBoundingClientRect(), tray = chip.closest('.wa-tray')!.getBoundingClientRect();
-        return { covers: x.left < name.right && x.right > name.left && x.top < name.bottom && x.bottom > name.top, clipped: x.top < tray.top - 0.5 || x.right > tray.right + 0.5 };
+        const t = chip.getBoundingClientRect(), x = chip.querySelector('.wa-att-x')!.getBoundingClientRect(), tray = chip.closest('.wa-tray')!.getBoundingClientRect();
+        return { inside: x.left >= t.left && x.right <= t.right && x.top >= t.top && x.bottom <= t.bottom, clipped: x.top < tray.top - 0.5 || x.right > tray.right + 0.5 };
       });
-      expect(overlap).toEqual({ covers: false, clipped: false });
+      expect(overlap).toEqual({ inside: true, clipped: false });
       await expect(field(page)).toHaveAttribute('placeholder', 'Add a caption');
       await expect(action(page)).toHaveAttribute('data-mode', 'send'); // attachments alone turn the mic into send
       await shot(page, theme, 'tray');
@@ -204,7 +207,7 @@ for (const theme of ['light', 'dark']) {
         document.querySelector('.wa-chat-pane')!.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
       });
       await expect(page.getByText('Drop to send to Marina Costa')).toBeHidden();
-      await expect(page.locator('.wa-att-chip')).toContainText('contrato.pdf');
+      await expect(page.locator('.wa-att-chip .wa-att-sel')).toHaveAttribute('title', 'contrato.pdf');
     });
 
     test('files over the WhatsApp limit (100 MB media) are refused with a toast naming the file and the limit', async ({ page }) => {
@@ -220,7 +223,7 @@ for (const theme of ['light', 'dark']) {
       await expect(toast).toContainText('101.0 MB');
       await expect(toast).toContainText('100 MB for photos, videos and audio');
       await expect(page.locator('.wa-att')).toHaveCount(1);
-      await expect(page.locator('.wa-att-chip')).toContainText('ok.txt');
+      await expect(page.locator('.wa-att-chip .wa-att-sel')).toHaveAttribute('title', 'ok.txt');
     });
 
     test('voice note: record UI, cancel, then record and send', async ({ page }) => {

@@ -128,7 +128,7 @@ for (const theme of ['light', 'dark']) {
   test(`${theme}: attachments: pick, caption, upload as base64, image bubble`, async ({ page }) => {
     await openChat(page, q, 'Marina Costa');
     await page.locator('.wa-composer input[type=file]').first().setInputFiles([{ name: 'foto.png', mimeType: 'image/png', buffer: PNG }, { name: 'orcamento.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 test') }]);
-    await expect(page.locator('.wa-tray')).toContainText('orcamento.pdf');
+    await expect(page.getByRole('button', { name: 'Show orcamento.pdf' })).toBeVisible();
     await field(page).fill('Segue a foto e o orçamento');
     await shot(page, `${theme}-wide-composer-attachments`);
     await field(page).press('Enter');
