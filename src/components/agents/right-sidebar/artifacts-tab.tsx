@@ -43,15 +43,22 @@ export default function ArtifactsTab({ client, sessionId, active }: { client: Ru
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [closedInSearch, setClosedInSearch] = useState<ReadonlySet<string>>(() => new Set());
   const requestId = useRef(0);
+  // One listing at a time: a big folder on a slow disk can take longer than REFRESH_MS, and a poll that started a new request
+  // and dropped the pending answer would never show anything. The next poll waits until the current request settles.
+  const inFlight = useRef(false);
 
   const load = useCallback(() => {
-    const id = ++requestId.current;
+    if (inFlight.current) return;
+    inFlight.current = true;
+    const id = requestId.current;
     client.listArtifacts(sessionId)
       .then((result) => { if (id === requestId.current) { setListing(result); setError(null); } })
-      .catch((cause) => { if (id === requestId.current) setError(errorMessage(cause)); });
+      .catch((cause) => { if (id === requestId.current) setError(errorMessage(cause)); })
+      .finally(() => { inFlight.current = false; });
   }, [client, sessionId]);
 
-  useEffect(() => { setListing(null); setError(null); setQuery(""); setExpanded(new Set()); }, [sessionId]);
+  // Switching session invalidates any answer still in flight (it belongs to the previous session) and allows a new request.
+  useEffect(() => { requestId.current++; inFlight.current = false; setListing(null); setError(null); setQuery(""); setExpanded(new Set()); }, [sessionId]);
   useEffect(() => { setClosedInSearch(new Set()); }, [query]);
   // Only poll while the tab is visible: panels stay mounted when hidden.
   useEffect(() => {

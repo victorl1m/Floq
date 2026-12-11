@@ -13,6 +13,8 @@ import { cleanRelativePath, contentDisposition, HAS_PROC_FD, HIDDEN_NAMES, openW
 
 const LIST_LIMIT = 500;
 const SCAN_LIMIT = 5_000;
+/** Files stat'ed at once while listing. */
+const STAT_CONCURRENCY = 24;
 const MAX_DEPTH = 4;
 const READ_LIMIT_BYTES = 512 * 1024;
 /** Download-link paths for this folder carry this prefix so a link cannot be replayed against the workspace endpoint. */
@@ -84,18 +86,30 @@ export class Artifacts {
         const handle = await opendir(base).catch(() => null);
         if (!handle) return;
         try {
-          for await (const dirent of handle) {
-            if (++scanned > SCAN_LIMIT) { truncated = true; return; }
-            const name = dirent.name;
-            if (HIDDEN_NAMES.has(name) || name.startsWith(".") || name.includes("\0")) continue;
-            const childRel = rel ? `${rel}/${name}` : name;
-            if (dirent.isDirectory()) { if (depth < MAX_DEPTH) await walk(join(abs, name), childRel, depth + 1); continue; }
-            if (!dirent.isFile()) continue; // symlinks are never listed
-            const file = await openWithin(root, join(base, name)).catch(() => null);
-            const info = file ? await file.stat().catch(() => null) : null;
-            await file?.close().catch(() => {});
-            if (info?.isFile()) entries.push({ name, path: childRel, size: info.size, modifiedAt: Math.round(info.mtimeMs) });
-          }
+          // Files are stat'ed in parallel batches: on an encrypted FUSE home one open+stat+close round trip is slow, and
+          // doing hundreds of them one after another made big folders take longer than the client's refresh interval.
+          const pending: Array<{ name: string; childRel: string }> = [];
+          const flush = async () => {
+            const batch = pending.splice(0);
+            await Promise.all(batch.map(async ({ name, childRel }) => {
+              const file = await openWithin(root, join(base, name)).catch(() => null);
+              const info = file ? await file.stat().catch(() => null) : null;
+              await file?.close().catch(() => {});
+              if (info?.isFile()) entries.push({ name, path: childRel, size: info.size, modifiedAt: Math.round(info.mtimeMs) });
+            }));
+          };
+          try {
+            for await (const dirent of handle) {
+              if (++scanned > SCAN_LIMIT) { truncated = true; return; }
+              const name = dirent.name;
+              if (HIDDEN_NAMES.has(name) || name.startsWith(".") || name.includes("\0")) continue;
+              const childRel = rel ? `${rel}/${name}` : name;
+              if (dirent.isDirectory()) { if (depth < MAX_DEPTH) await walk(join(abs, name), childRel, depth + 1); continue; }
+              if (!dirent.isFile()) continue; // symlinks are never listed
+              pending.push({ name, childRel });
+              if (pending.length >= STAT_CONCURRENCY) await flush();
+            }
+          } finally { await flush(); }
         } finally { await handle.close().catch(() => {}); }
       } finally { await dirHandle.close().catch(() => {}); }
     };
