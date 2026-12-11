@@ -6,7 +6,7 @@ import { RefreshFailure, expiryOf, validCredential } from "./credentials.js";
 import { decryptSecret, encryptSecret } from "./crypto.js";
 import { badRequest, conflict, notFound } from "./errors.js";
 import { log } from "./logger.js";
-import type { UsageWindow } from "./usage.js";
+import { RateLimitedError, backoffMs, type UsageWindow } from "./usage.js";
 
 /**
  * Several Claude logins per user (docs/design/claude-swap-fallback.md, section 7/8).
@@ -80,7 +80,7 @@ const USAGE_BACKOFF_MS = 5 * 60_000;
 
 export class ClaudeAccounts {
   private readonly chains = new Map<string, Promise<unknown>>();
-  private readonly usageCache = new Map<string, { at: number; windows: UsageWindow[] | null; backoffUntil: number }>();
+  private readonly usageCache = new Map<string, { at: number; windows: UsageWindow[] | null; backoffUntil: number; failures?: number }>();
   private timer: NodeJS.Timeout | undefined;
   /** Called before a switch (outside the per-user chain): adopt any credential the CLI rotated in the sandbox file, so a rotated refresh token is not lost. */
   beforeSwitch?: (userId: string) => Promise<void>;
@@ -419,10 +419,26 @@ export class ClaudeAccounts {
 
   /** Usage windows of one slot (cached for a minute), or null when unknown. */
   async usageOf(userId: string, slot: string): Promise<UsageWindow[] | null> {
+    return this.loadUsage(userId, slot, false);
+  }
+
+  /**
+   * Usage fetched at or after `since` (ms epoch): asks the API now when the cache is older, but never while a rate-limit backoff runs.
+   * Null when the API cannot answer: a stale value must never stand in for a fresh one (the caller then falls back to the CLI's banner).
+   */
+  async freshUsageOf(userId: string, slot: string, since: number): Promise<UsageWindow[] | null> {
+    const windows = await this.loadUsage(userId, slot, true);
+    const entry = this.usageCache.get(userId + ":" + slot);
+    if (windows && entry && entry.at >= since) return windows;
+    log.info("claude_accounts.usage_not_fresh", { userId, slot, backoffMs: Math.max(0, (entry?.backoffUntil ?? 0) - Date.now()) });
+    return null;
+  }
+
+  private async loadUsage(userId: string, slot: string, force: boolean): Promise<UsageWindow[] | null> {
     if (!this.fetchUsage || !SLOT.test(slot)) return null;
     const key = userId + ":" + slot;
     const hit = this.usageCache.get(key);
-    if (hit && (Date.now() - hit.at < USAGE_CACHE_MS || Date.now() < hit.backoffUntil)) return hit.windows;
+    if (hit && ((!force && Date.now() - hit.at < USAGE_CACHE_MS) || Date.now() < hit.backoffUntil)) return hit.windows;
     const active = await this.activeSlot(userId);
     let data: CredentialData | null;
     if (slot === active) data = await this.credentials.get(userId, "claude");
@@ -433,12 +449,15 @@ export class ClaudeAccounts {
     if (!data) return null;
     try {
       const windows = await this.fetchUsage(data);
-      this.usageCache.set(key, { at: Date.now(), windows, backoffUntil: 0 });
+      this.usageCache.set(key, { at: Date.now(), windows, backoffUntil: 0, failures: 0 });
       return windows;
     } catch (error) {
       // Serve the last known value and stop asking for a while: hammering a 429 only extends the rate limit.
       const last = hit?.windows ?? null;
-      this.usageCache.set(key, { at: hit?.at ?? 0, windows: last, backoffUntil: Date.now() + USAGE_BACKOFF_MS });
+      const limited = error instanceof RateLimitedError || (error instanceof Error && error.message === "rate_limited");
+      const failures = (hit?.failures ?? 0) + 1;
+      const wait = limited ? backoffMs(failures, error instanceof RateLimitedError ? error.retryAfterMs : null) : USAGE_BACKOFF_MS;
+      this.usageCache.set(key, { at: hit?.at ?? 0, windows: last, backoffUntil: Date.now() + wait, failures });
       log.warn("claude_accounts.usage_failed", { userId, slot, reason: error instanceof Error ? error.message.slice(0, 80) : "unknown" });
       return last;
     }

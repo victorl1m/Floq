@@ -22,6 +22,28 @@ export interface ProviderUsage {
 
 const CACHE_MS = 60_000;
 const RATE_LIMIT_BACKOFF_MS = 5 * 60_000;
+const MAX_BACKOFF_MS = 30 * 60_000;
+const MAX_RETRY_AFTER_MS = 60 * 60_000;
+
+/** The usage endpoint answered 429. `retryAfterMs` is its Retry-After header (null when absent). */
+export class RateLimitedError extends Error {
+  constructor(readonly retryAfterMs: number | null = null) { super("rate_limited"); }
+}
+
+/** Retry-After as seconds or an HTTP date, in ms; null when absent or unreadable. */
+export function parseRetryAfter(value: string | null | undefined, now = Date.now()): number | null {
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.round(seconds * 1000);
+  const at = Date.parse(value);
+  return Number.isFinite(at) ? Math.max(0, at - now) : null;
+}
+
+/** How long to leave the usage endpoint alone after `failures` consecutive 429s: doubling from 5 minutes (cap 30), never less than Retry-After (cap 1 h). */
+export function backoffMs(failures: number, retryAfterMs: number | null | undefined = null): number {
+  const exponential = Math.min(MAX_BACKOFF_MS, RATE_LIMIT_BACKOFF_MS * 2 ** Math.max(0, failures - 1));
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(exponential, retryAfterMs ?? 0));
+}
 
 // Endpoints and headers as used by the installed CLIs (Claude Code 2.1.319 /usage, codex-cli 0.166.0 /status).
 const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
@@ -84,6 +106,8 @@ interface Entry {
   value: ProviderUsage;
   at: number;
   backoffUntil: number;
+  /** Consecutive rate-limited fetches (drives the backoff). */
+  failures?: number;
 }
 
 function percent(value: unknown): number | null {
@@ -130,7 +154,7 @@ export class UsageService {
       const windows = provider === "claude" ? await this.claude(data) : await this.codex(data);
       const value: ProviderUsage = { connected: true, plan, windows, fetchedAt: new Date().toISOString() };
       if (windows.length === 0) value.error = "No plan usage reported for this account";
-      this.cache.set(key, { value, at: Date.now(), backoffUntil: 0 });
+      this.cache.set(key, { value, at: Date.now(), backoffUntil: 0, failures: 0 });
       return value;
     } catch (error) {
       const rateLimited = error instanceof Error && error.message === "rate_limited";
@@ -143,15 +167,17 @@ export class UsageService {
         fetchedAt: last?.fetchedAt ?? new Date().toISOString(),
         error: message,
       };
-      this.cache.set(key, { value, at: Date.now(), backoffUntil: rateLimited ? Date.now() + RATE_LIMIT_BACKOFF_MS : 0 });
-      log.warn("usage.fetch_failed", { userId, provider, reason: message });
+      const failures = rateLimited ? (cached?.failures ?? 0) + 1 : 0;
+      const wait = rateLimited ? backoffMs(failures, error instanceof RateLimitedError ? error.retryAfterMs : null) : 0;
+      this.cache.set(key, { value, at: Date.now(), backoffUntil: rateLimited ? Date.now() + wait : 0, failures });
+      log.warn("usage.fetch_failed", { userId, provider, reason: message, ...(rateLimited ? { retryInMs: wait } : {}) });
       return value;
     }
   }
 
   private async getJson(url: string, headers: Record<string, string>, provider: string): Promise<Record<string, unknown>> {
     const response = await fetch(url, { headers: { Accept: "application/json", "User-Agent": "floq-runtime", ...headers }, signal: AbortSignal.timeout(15_000) });
-    if (response.status === 429) throw new Error("rate_limited");
+    if (response.status === 429) throw new RateLimitedError(parseRetryAfter(response.headers.get("retry-after")));
     if (!response.ok) throw new Error(usageErrorMessage(response.status, provider));
     const body = (await response.json()) as Record<string, unknown>;
     if (!this.shapeLogged.has(provider)) {

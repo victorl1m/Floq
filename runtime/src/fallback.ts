@@ -248,6 +248,8 @@ export interface FallbackAccounts {
   reserveSlots(userId: string, order: string[]): Promise<Array<{ slot: string; label: string }>>;
   list(userId: string): Promise<Array<{ slot: string; label: string }>>;
   usageOf(userId: string, slot: string): Promise<UsageWindow[] | null>;
+  /** Usage fetched at or after `since` (ms epoch), asking the API now when the cache is older; null when it cannot answer (rate limited, error, backoff). Never a stale value. */
+  freshUsageOf?(userId: string, slot: string, since: number): Promise<UsageWindow[] | null>;
   switchTo(userId: string, slot: string): Promise<{ from: string; to: string; changed: boolean }>;
 }
 
@@ -270,8 +272,10 @@ export function accountUsable(windows: UsageWindow[] | null, rateLimitType: stri
  * them to another account) with the limit not reached. A terminal banner counts only when the account's usage confirms it
  * (readable and full for that window), or, with usage unknown, when its reset fits the window (a 5-hour limit resets within 5 hours).
  */
-export function terminalBannerStale(windows: UsageWindow[] | null, rateLimitType: string, kind: LimitKind, resetsAt: string | number | null | undefined, now: number): boolean {
-  if (windows && windows.length) {
+export function terminalBannerStale(windows: UsageWindow[] | null, rateLimitType: string, kind: LimitKind, resetsAt: string | number | null | undefined, now: number, fresh = false): boolean {
+  // Only usage fetched AFTER the banner can overrule it. A cached value (older than the banner, or the last good one while the usage
+  // endpoint is rate-limiting) is exactly what hides a real limit: the CLI's own banner wins then.
+  if (fresh && windows && windows.length) {
     const full = windows.some((w) => w.usedPercent >= NEAR_FULL_PERCENT && (w.id === rateLimitType || w.id === "five_hour" || w.id === "seven_day"))
       || (kind !== "window" && windows.some((w) => w.id === "extra_usage" && w.usedPercent >= 100));
     return !full;
@@ -279,6 +283,19 @@ export function terminalBannerStale(windows: UsageWindow[] | null, rateLimitType
   const at = typeof resetsAt === "number" ? resetsAt * (resetsAt < 1e12 ? 1000 : 1) : typeof resetsAt === "string" ? Date.parse(resetsAt) : NaN;
   if (rateLimitType === "five_hour" && Number.isFinite(at) && at - now > 5.5 * 3_600_000) return true;
   return false;
+}
+
+/**
+ * A terminal banner seen after this agent was moved to another account is, until proven otherwise, the OLD account's banner redrawn
+ * by the restarted CLI (same reset time, or right after the switch): it must not block the new account or park the agent again.
+ */
+export function isOldAccountBanner(state: FallbackState | null | undefined, activeSlot: string, resetsAt: string | null, now: number): boolean {
+  if (!state || state.current.kind !== "account" || state.current.slot !== activeSlot) return false;
+  const last = Date.parse(state.swaps[state.swaps.length - 1] ?? "");
+  if (Number.isFinite(last) && now - last < 120_000) return true;
+  const a = Date.parse(state.resetsAt ?? "");
+  const b = Date.parse(resetsAt ?? "");
+  return Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 120_000;
 }
 
 /** Reserve slots that can take over: usable usage and not already found blocked in this fallback. Pure part of the chain walk. */
@@ -331,7 +348,7 @@ export class FallbackService {
   /** Agents waiting for a usage limit (paused state) -> since when. Rebuilt from the database at start(). */
   private readonly waiting = new Map<string, number>();
   private readonly screen = new Map<string, string>();
-  private readonly ttyEvents = new Map<string, { rateLimitType: string; kind: LimitKind; resetsAt: string | null; text: string }>();
+  private readonly ttyEvents = new Map<string, { rateLimitType: string; kind: LimitKind; resetsAt: string | null; text: string; at: number }>();
   private stopped = false;
   private readonly now: () => number;
   private readonly random: () => number;
@@ -379,7 +396,7 @@ export class FallbackService {
       const tail = appendTail(this.screen.get(id) ?? "", data);
       this.screen.set(id, tail);
       const hit = classifyBanner(tail, this.now());
-      if (hit && !this.ttyEvents.has(id)) this.ttyEvents.set(id, { rateLimitType: hit.rateLimitType, kind: hit.kind, resetsAt: hit.resetsAt, text: tail.slice(-300) });
+      if (hit && !this.ttyEvents.has(id)) this.ttyEvents.set(id, { rateLimitType: hit.rateLimitType, kind: hit.kind, resetsAt: hit.resetsAt, text: tail.slice(-300), at: this.now() });
     }
     if (this.debounce.has(id)) return;
     const timer = setTimeout(() => {
@@ -388,6 +405,13 @@ export class FallbackService {
     }, TAIL_DEBOUNCE_MS);
     timer.unref();
     this.debounce.set(id, timer);
+  }
+
+  /** Usage of a slot for judging a banner: fresh (fetched after `since`) when the API answers, otherwise not fresh. */
+  private async bannerUsage(userId: string, slot: string, since: number): Promise<{ windows: UsageWindow[] | null; fresh: boolean }> {
+    if (!this.accounts) return { windows: null, fresh: false };
+    const windows = this.accounts.freshUsageOf ? await this.accounts.freshUsageOf(userId, slot, since).catch(() => null) : await this.accounts.usageOf(userId, slot).catch(() => null);
+    return { windows, fresh: Boolean(windows && windows.length) };
   }
 
   evaluate(id: string, userId: string): Promise<void> {
@@ -421,11 +445,17 @@ export class FallbackService {
     if (!event && tty) {
       const slot = this.accounts ? await this.accounts.activeSlot(userId) : "primary";
       const when = this.now();
-      const windows = this.accounts ? await this.accounts.usageOf(userId, slot).catch(() => null) : null;
-      if (terminalBannerStale(windows, tty.rateLimitType, tty.kind ?? "window", tty.resetsAt, when)) {
-        log.info("fallback.banner_ignored", { sessionId: id, rateLimitType: tty.rateLimitType, usageKnown: Boolean(windows && windows.length) });
+      // The banner is a TRIGGER to ask the usage API now, not a verdict: only usage fetched after it can say the window has room.
+      const { windows, fresh } = await this.bannerUsage(userId, slot, tty.at);
+      const kind = tty.kind ?? "window";
+      const proofOfRoom = terminalBannerStale(windows, tty.rateLimitType, kind, tty.resetsAt, when, fresh);
+      const oldAccount = isOldAccountBanner(row.fallback_state, slot, tty.resetsAt, when);
+      const fullProven = fresh && !terminalBannerStale(windows, tty.rateLimitType, kind, tty.resetsAt, when, true);
+      if (proofOfRoom || (oldAccount && !fullProven)) {
+        log.info("fallback.banner_ignored", { sessionId: id, rateLimitType: tty.rateLimitType, usageKnown: Boolean(windows && windows.length), usageFresh: fresh, reason: proofOfRoom ? "fresh_usage_has_room" : "old_account_banner" });
         this.screen.delete(id); // the redrawn text must not match again on the next output frame
       } else {
+        if (!fresh) log.info("fallback.banner_trusted", { sessionId: id, rateLimitType: tty.rateLimitType, reason: "usage_unavailable" });
         event = { uuid: `tty:${slot}:${tty.rateLimitType}:${tty.resetsAt ?? Math.floor(when / 3_600_000)}`, rateLimitType: tty.rateLimitType, resetsAt: tty.resetsAt, timestamp: new Date(when).toISOString(), text: tty.text, latest: true, kind: tty.kind, source: "terminal" };
       }
     }
@@ -730,7 +760,11 @@ export class FallbackService {
     if (!row || !state || state.keep) return;
     // The account that was blocked decides the reset (it may not be the active one after an account switch).
     const slotWindows = state.scope.slot && this.accounts && state.scope.slot !== (await this.accounts.activeSlot(userId)) ? await this.accounts.usageOf(userId, state.scope.slot).catch(() => null) : null;
-    const w = slotWindows ? slotWindows.find((x) => x.id === state.scope.window) ?? null : await this.usage?.claudeWindow(userId, state.scope.window).catch(() => null);
+    // Fresh API answer first (a manual or early reset shows up there at once); the cached value only when the API cannot answer.
+    const checkSlot = state.scope.slot ?? (this.accounts ? await this.accounts.activeSlot(userId) : null);
+    const freshWindows = this.accounts?.freshUsageOf && checkSlot ? await this.accounts.freshUsageOf(userId, checkSlot, this.now() - 60_000).catch(() => null) : null;
+    const freshWindow = freshWindows?.length ? freshWindows.find((x) => x.id === state.scope.window) ?? null : null;
+    const w = freshWindow ?? (slotWindows ? slotWindows.find((x) => x.id === state.scope.window) ?? null : await this.usage?.claudeWindow(userId, state.scope.window).catch(() => null));
     // Before the reported reset only real usage decides: still full or unknown -> look again in a few minutes (attempts are not used up);
     // known and no longer full -> the limit was cleared early (usage reset, extra usage): resume now instead of sleeping until the clock says so.
     const resetAt = state.resetsAt ? Date.parse(state.resetsAt) : NaN;

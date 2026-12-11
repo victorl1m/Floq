@@ -41,7 +41,7 @@ test('T-13 toggling a step and the master switch patch the setting; steps lock w
   await expect(page.getByText('Smaller Claude model')).toBeHidden(); // steps are hidden while the fallback is off
 });
 
-for (const kind of ['model', 'paused']) {
+for (const kind of ['paused']) {
   test(`T-13 badge (${kind}): shows state, popover has reset and origin, buttons call the API`, async ({ page }) => {
     await open(page, `?kind=${kind}&theme=dark`);
     const badge = page.getByTestId('fallback-badge');
@@ -93,13 +93,14 @@ test('T-13 unavailable steps say why they are skipped (no second account, Codex 
   await expect(page.getByTestId('usage-fallback-codex-unavailable')).toHaveCount(0);
 });
 
-test('T-13 badge: an account fallback reads "Fallback: Work" (no doubled word) and a Return refused as still limited explains itself', async ({ page }) => {
-  await open(page, '?kind=account&still=1');
-  const badge = page.getByTestId('fallback-badge');
-  await expect(badge).toHaveText('Fallback: Work');
-  await badge.click();
-  await page.getByRole('button', { name: 'Return now' }).click();
-  await expect(page.getByText('Your usage limit is still on')).toBeVisible();
+test('routed agent (account / model) shows no usage-limit label in the header; a waiting one does', async ({ page }) => {
+  await open(page, '?kind=paused');
+  await expect(page.getByTestId('fallback-badge')).toContainText('Waiting for limit'); // limit hit, not routed yet
+  for (const kind of ['account', 'model']) {
+    await open(page, `?kind=${kind}`); // routed to another account / lower model
+    await expect(page.getByTestId('fallback-badge')).toHaveCount(0);
+    await expect(page.getByText(/usage limit reached|Waiting for limit|Fallback:/i)).toHaveCount(0);
+  }
 });
 
 test('T-13 per-agent policy: the card menu shows the current choice and saves Model only / Pause instead / default', async ({ page }) => {

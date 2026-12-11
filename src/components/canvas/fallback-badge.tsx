@@ -25,6 +25,9 @@ export function FallbackBadge({ sessionId, fallback }: { sessionId: string; fall
     const [busy, setBusy] = useState(false);
     const reset = resetText(fallback.resetsAt);
     const paused = fallback.kind === "paused";
+    // The label means "this agent is waiting for a usage limit". Once the agent is routed (another account, model or Codex) it is
+    // working again: no limit label stays in the header (the runtime clears a paused state at the reset, on resume and on a manual reset).
+    if (!paused) return null;
 
     async function act(action: "return" | "keep") {
         setBusy(true);

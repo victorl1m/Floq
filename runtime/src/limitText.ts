@@ -62,8 +62,17 @@ export function classifyLimitText(raw: string, now: number): LimitText | null {
 const BANNER = /(usage limit reached\s*[\u00b7\u2022]\s*continuing automatically at|you['\u2019]ve hit your [^\n\u00b7]{0,80}\s[\u00b7\u2022]\s)/i;
 
 export function classifyBanner(raw: string, now: number): LimitText | null {
-  const text = stripAnsiText(raw);
-  return BANNER.test(text) ? classifyLimitText(text, now) : null;
+  // Classify only the banner's own line (the LAST one on the screen), never the whole screen tail: agent output or an older message
+  // above it that mentions a "spend limit" or an org limit used to turn an ordinary 5-hour banner into a spend_limit.
+  const lines = stripAnsiText(raw).split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!BANNER.test(lines[i]!)) continue;
+    const next = lines[i + 1] ?? "";
+    // A narrow terminal can wrap the reset clock onto the next line.
+    const banner = /\b(resets?|continuing automatically at)\b/i.test(next) && !/\b(resets?|continuing automatically at)\b/i.test(lines[i]!) ? lines[i] + " " + next : lines[i]!;
+    return classifyLimitText(banner, now);
+  }
+  return null;
 }
 
 /** Keep the screen tail bounded: strip escapes, append, cut to the last `max` chars. */

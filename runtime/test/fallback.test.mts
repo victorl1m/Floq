@@ -1159,10 +1159,117 @@ test("an old limit banner redrawn when a paused agent wakes is ignored while the
 
 test("terminalBannerStale: usage decides when known; with usage unknown a 5-hour reset more than 5 hours away is stale", () => {
   const now = Date.parse("2026-11-25T18:00:00Z");
-  assert.equal(terminalBannerStale([{ id: "five_hour", label: "", usedPercent: 12, resetsAt: null }], "five_hour", "window", null, now), true);
-  assert.equal(terminalBannerStale([{ id: "five_hour", label: "", usedPercent: 99, resetsAt: null }], "five_hour", "window", null, now), false);
-  assert.equal(terminalBannerStale([{ id: "seven_day", label: "", usedPercent: 100, resetsAt: null }], "five_hour", "window", null, now), false);
+  assert.equal(terminalBannerStale([{ id: "five_hour", label: "", usedPercent: 12, resetsAt: null }], "five_hour", "window", null, now, true), true);
+  assert.equal(terminalBannerStale([{ id: "five_hour", label: "", usedPercent: 12, resetsAt: null }], "five_hour", "window", null, now, false), false, "stale usage never overrules the banner");
+  assert.equal(terminalBannerStale([{ id: "five_hour", label: "", usedPercent: 99, resetsAt: null }], "five_hour", "window", null, now, true), false);
+  assert.equal(terminalBannerStale([{ id: "seven_day", label: "", usedPercent: 100, resetsAt: null }], "five_hour", "window", null, now, true), false);
   assert.equal(terminalBannerStale(null, "five_hour", "window", "2026-11-26T15:50:00Z", now), true);
   assert.equal(terminalBannerStale(null, "five_hour", "window", "2026-11-25T20:50:00Z", now), false);
   assert.equal(terminalBannerStale(null, "seven_day", "window", "2026-11-28T10:00:00Z", now), false);
+});
+
+
+// ---- usage-limit routing from the terminal banner (production bug: the agent that hit the limit was not routed) ----
+import { isOldAccountBanner } from "../dist/fallback.js";
+import { backoffMs, parseRetryAfter, UsageService } from "../dist/usage.js";
+
+const BANNER_TEXT = "You've hit your 5-hour limit · resets 4:20am (UTC)\r\n";
+type Win = Array<{ id: string; usedPercent: number }>;
+function bannerSetup(opts: { stale: Win | null; fresh?: Win | null }) {
+  const h = harness({ transcript: "", settings: accountChain() });
+  const a = fakeAccounts({ usage: { primary: opts.stale as never, acct_b0b0b0b0: [{ id: "five_hour", usedPercent: 10 }] } });
+  (a.api as { freshUsageOf?: unknown }).freshUsageOf = async (_u: string, slot: string) => (slot === a.st.active ? (opts.fresh ?? null) : null);
+  h.svc.accounts = a.api;
+  return { h, a };
+}
+
+test("banner + STALE usage (fetch rate-limited, shows room) routes the agent that hit the limit, restarts it with a continue notice", async () => {
+  const { h, a } = bannerSetup({ stale: [{ id: "five_hour", usedPercent: 12 }], fresh: null });
+  h.svc.onOutput("a1", "u1", BANNER_TEXT);
+  await h.svc.evaluate("a1", "u1");
+  assert.deepEqual(a.st.switches, ["acct_b0b0b0b0"]);
+  assert.deepEqual(h.calls, ["restart:opus"], "this very session is restarted on the new account");
+  assert.match(h.notices[0]!, /You are now on Work\. Continue the task/);
+  h.svc.stop();
+});
+
+test("banner + FRESH usage that proves room is ignored; fresh full usage routes", async () => {
+  const room = bannerSetup({ stale: [{ id: "five_hour", usedPercent: 100 }], fresh: [{ id: "five_hour", usedPercent: 12 }] });
+  room.h.svc.onOutput("a1", "u1", BANNER_TEXT);
+  await room.h.svc.evaluate("a1", "u1");
+  assert.deepEqual(room.a.st.switches, []);
+  assert.equal(room.h.row.fallback_state, null);
+  const full = bannerSetup({ stale: [{ id: "five_hour", usedPercent: 5 }], fresh: [{ id: "five_hour", usedPercent: 100 }] });
+  full.h.svc.onOutput("a1", "u1", BANNER_TEXT);
+  await full.h.svc.evaluate("a1", "u1");
+  assert.deepEqual(full.a.st.switches, ["acct_b0b0b0b0"]);
+  room.h.svc.stop(); full.h.svc.stop();
+});
+
+test("a 5-hour banner under text that mentions a spend limit is NOT classified as spend_limit", () => {
+  const tail = "agent notes: the org's monthly spend limit and /usage-credits are unrelated\n" + BANNER_TEXT;
+  const hit = classifyBanner(tail, Date.parse("2026-11-18T01:00:00Z"));
+  assert.deepEqual([hit?.rateLimitType, hit?.kind], ["five_hour", "window"]);
+});
+
+test("spend_limit uses the same chain: a reserve account takes over instead of parking with no_step", async () => {
+  const h = harness({ transcript: "", settings: accountChain() });
+  const a = fakeAccounts({ usage: okUsage }); h.svc.accounts = a.api;
+  h.svc.onOutput("a1", "u1", "You've hit your org's monthly spend limit · run /usage-credits to ask your admin\r\n");
+  await h.svc.evaluate("a1", "u1");
+  assert.deepEqual(a.st.switches, ["acct_b0b0b0b0"]);
+  assert.equal(h.row.fallback_state?.scope.window, "spend_limit");
+  assert.equal(h.row.fallback_state?.current.kind, "account");
+  h.svc.stop();
+});
+
+test("old account's banner redrawn after the switch does not park or re-route the agent", async () => {
+  const { h, a } = bannerSetup({ stale: [{ id: "five_hour", usedPercent: 12 }], fresh: null });
+  h.svc.onOutput("a1", "u1", BANNER_TEXT);
+  await h.svc.evaluate("a1", "u1");
+  h.calls.length = 0;
+  h.advance(20_000);
+  h.svc.onOutput("a1", "u1", BANNER_TEXT); // the restarted CLI redraws the old banner
+  await h.svc.evaluate("a1", "u1");
+  assert.deepEqual(a.st.switches, ["acct_b0b0b0b0"], "no second switch");
+  assert.deepEqual(h.calls, [], "no restart, no park");
+  assert.equal(h.row.fallback_state?.current.kind, "account");
+  assert.equal(isOldAccountBanner(h.row.fallback_state, "acct_b0b0b0b0", null, Date.now() + 10 * 60_000), false, "much later with another reset time it counts again");
+  h.svc.stop();
+});
+
+test("manual/early reset: a waiting agent is resumed with 'proceed' when the FRESH API shows the window has room", async () => {
+  const h = harness({ transcript: jl(user("go"), limit(fiveHour, "five_hour", "e1")) });
+  const a = fakeAccounts({ usage: { primary: [{ id: "five_hour", usedPercent: 100 }] }, reserves: [] });
+  (a.api as { freshUsageOf?: unknown }).freshUsageOf = async () => [{ id: "five_hour", label: "", usedPercent: 0, resetsAt: null }];
+  h.svc.accounts = a.api;
+  await h.svc.evaluate("a1", "u1");
+  assert.equal(h.row.fallback_state?.current.kind, "paused");
+  h.calls.length = 0; h.notices.length = 0;
+  await (h.svc as unknown as { onReset(id: string, u: string, n: number): Promise<void> }).onReset("a1", "u1", 0); // still an hour before the reset
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.row.fallback_state, null, "waiting state (header label) cleared");
+  assert.deepEqual(h.notices, ["PARENT proceed"]);
+  h.svc.stop();
+});
+
+test("usage backoff: doubles, honours Retry-After, is capped; UsageService stops asking while backed off", async () => {
+  assert.equal(backoffMs(1), 300_000);
+  assert.equal(backoffMs(2), 600_000);
+  assert.equal(backoffMs(9), 1_800_000);
+  assert.equal(backoffMs(1, 900_000), 900_000);
+  assert.equal(backoffMs(1, 10 * 3_600_000), 3_600_000);
+  assert.equal(parseRetryAfter("120"), 120_000);
+  assert.equal(parseRetryAfter(null), null);
+  assert.equal(parseRetryAfter(new Date(Date.now() + 60_000).toUTCString(), Date.now()) !== null, true);
+  let fetches = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () => { fetches++; return new Response("{}", { status: 429, headers: { "retry-after": "900" } }); }) as typeof fetch;
+  try {
+    const svc = new UsageService({ refresh: async () => undefined, get: async (_u: string, p: string) => (p === "claude" ? { accessToken: "t" } : null) } as never);
+    const first = await svc.get("u1");
+    assert.match(first.claude?.error ?? "", /Rate limited/);
+    await svc.get("u1");
+    assert.equal(fetches, 1, "no second request inside the backoff");
+  } finally { globalThis.fetch = realFetch; }
 });
